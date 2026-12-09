@@ -69,6 +69,10 @@ discovery = M3U8 + Subsonic. Genre radars are kinds `genre:<tag>`; Artist Radio 
 - Long or heavy work = a job kind in `runtime.HANDLERS`, never inline in an API handler.
 - Config comes only from `DD_*` env vars (`config.py`); UI-changeable settings live in the `kv` table.
 - Tests run offline with mocked HTTP (`tests/conftest.py`); add tests for new generators/rules in the same style.
+- UI follows the Raycast design system (getdesign.md/raycast): dark-only, surface ladder `--canvas` -> `--surface`
+  -> `--surface-elevated` -> `--surface-card`, 1px hairline borders, no shadows, Inter with `ss03`, white `button.p`
+  as the only primary action, accent colors (green/yellow/red/blue) only for status. Use the tokens in the `:root`
+  block of `static/index.html`; `--bg/--sf/--tx/--mu/--ac/...` are legacy aliases kept for inline styles.
 
 ## Design doc vs. reality
 
