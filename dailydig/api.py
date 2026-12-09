@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import __version__, bandit, cleanup, evaluation, playlists, releases, scrobble, taste, trending
+from . import __version__, activity, bandit, cleanup, evaluation, playlists, releases, scrobble, taste, trending
 from .config import get_settings
 from .context import Context
 from .db import now
@@ -131,6 +131,86 @@ async def system(request: Request):
 @app.get("/api/jobs")
 async def jobs(request: Request):
     return C(request).queue.recent(100)
+
+
+# ---- activity panel: what every job is doing, and why things wait ---------------------------------
+JOB_LABELS = {"build_playlist": "Build playlist", "download_track": "Download", "deliver_playlist": "Deliver playlist",
+              "taste_sync": "Sync listens and stars", "train_ranker": "Train the ranker", "cleanup": "Cleanup",
+              "charts_refresh": "Refresh charts", "release_calendar": "Release calendar",
+              "eval_report": "Evaluation report", "scrobble_forward": "Forward a scrobble"}
+LIVE_DL = "SELECT 1 FROM jobs j WHERE j.dedupe_key='dl:'||playlist_tracks.id AND j.state IN ('queued','running')"
+
+
+def _describe_jobs(ctx: Context, rows: list) -> list[dict]:
+    pls = {r["id"]: r["name"] for r in ctx.db.query("SELECT id, name FROM playlists")}
+    payloads = {r["id"]: json.loads(r["payload"] or "{}") for r in rows}
+    tids = [p.get("id") for r in rows if r["kind"] == "download_track" for p in [payloads[r["id"]]] if p.get("id")]
+    tracks = {}
+    if tids:
+        tracks = {r["id"]: dict(r) for r in ctx.db.query(
+            "SELECT id, playlist_id, artist, title, status, error, video_id, file_path FROM playlist_tracks"
+            f" WHERE id IN ({','.join('?' * len(tids))})", tids)}
+    out = []
+    for r in rows:
+        p = payloads[r["id"]]
+        j = {k: r[k] for k in ("id", "kind", "state", "attempts", "max_attempts", "run_at", "created_at",
+                               "updated_at", "lease_until", "error")}
+        j["label"] = JOB_LABELS.get(r["kind"], r["kind"])
+        j["progress"] = activity.parse(r["progress"])
+        j["title"], j["playlist"], j["track"] = j["label"], None, None
+        if r["kind"] == "download_track":
+            t = tracks.get(p.get("id"))
+            if t:
+                j["track"] = t
+                j["title"] = f"{t['artist']} - {t['title']}"
+                j["playlist"] = pls.get(t["playlist_id"])
+        elif "playlist_id" in p:
+            j["playlist"] = pls.get(p["playlist_id"])
+            j["title"] = f"{j['label']}: {j['playlist'] or '#' + str(p['playlist_id'])}"
+            if p.get("waits"):
+                j["waits"] = p["waits"]
+        elif r["kind"] == "scrobble_forward":
+            j["title"] = f"{j['label']} to {p.get('sink') or 'a sink'}"
+        out.append(j)
+    return out
+
+
+@app.get("/api/activity")
+async def activity_view(request: Request):
+    ctx = C(request)
+    q = lambda where, order, n: ctx.db.query(  # noqa: E731
+        f"SELECT * FROM jobs WHERE {where} ORDER BY {order} LIMIT {int(n)}")
+    queued_total = ctx.db.one("SELECT COUNT(*) n FROM jobs WHERE state='queued'")["n"]
+    pls = {r["id"]: r["name"] for r in ctx.db.query("SELECT id, name FROM playlists")}
+    # tracks that claim to be in flight but have no download job behind them: they will never move by themselves
+    orphans = [dict(r) | {"playlist": pls.get(r["playlist_id"])} for r in ctx.db.query(
+        "SELECT id, playlist_id, artist, title, status, error FROM playlist_tracks "
+        f"WHERE status IN ('pending','downloading','approved') AND NOT EXISTS ({LIVE_DL}) ORDER BY id LIMIT 200")]
+    return {
+        "now": now(), "workers": ctx.settings.workers, "dl_concurrency": ctx.settings.dl_concurrency,
+        "auto_download": ctx.settings.auto_download,
+        "counts": ctx.queue.counts(),
+        "tracks": {r["status"]: r["n"] for r in ctx.db.query(
+            "SELECT status, COUNT(*) n FROM playlist_tracks WHERE status!='retired' GROUP BY status")},
+        "running": _describe_jobs(ctx, q("state='running'", "updated_at", 50)),
+        "queued": _describe_jobs(ctx, q("state='queued'", "run_at, id", 150)),
+        "queued_total": queued_total,
+        "failed": _describe_jobs(ctx, q("state='failed'", "updated_at DESC", 15)),
+        "done": _describe_jobs(ctx, q("state='done'", "updated_at DESC", 15)),
+        "orphans": orphans,
+    }
+
+
+@app.get("/api/jobs/{jid}")
+async def job_detail(jid: int, request: Request):
+    ctx = C(request)
+    r = ctx.db.one("SELECT * FROM jobs WHERE id=?", (jid,))
+    if not r:
+        raise HTTPException(404, "job not found")
+    out = _describe_jobs(ctx, [r])[0]
+    out["payload"] = json.loads(r["payload"] or "{}")
+    out["result"] = activity.parse(r["result"])
+    return out
 
 
 @app.post("/api/sync")
@@ -254,6 +334,9 @@ async def retry(tid: int, request: Request):
     ctx = C(request)
     n = ctx.db.execute("UPDATE playlist_tracks SET status='pending', error=NULL, video_id=NULL, match_json=NULL "
                        "WHERE id=? AND status IN ('failed','review')", (tid,))
+    if not n:   # stuck "in flight" with no download job behind it (activity orphans): keep its match, just requeue
+        n = len(ctx.db.query("SELECT id FROM playlist_tracks WHERE id=? AND status IN ('pending','downloading','approved')"
+                             f" AND NOT EXISTS ({LIVE_DL})", (tid,)))
     if not n:
         raise HTTPException(404, "track not found or not retryable")
     ctx.queue.enqueue("download_track", {"id": tid}, dedupe_key=f"dl:{tid}", max_attempts=2)
@@ -366,7 +449,9 @@ async def events(request: Request):
         while not await request.is_disconnected():
             snap = {"jobs": ctx.queue.counts(),
                     "tracks": {r["status"]: r["n"] for r in ctx.db.query(
-                        "SELECT status, COUNT(*) n FROM playlist_tracks WHERE status!='retired' GROUP BY status")}}
+                        "SELECT status, COUNT(*) n FROM playlist_tracks WHERE status!='retired' GROUP BY status")},
+                    "stuck": ctx.db.one("SELECT COUNT(*) n FROM playlist_tracks WHERE status IN "
+                                        f"('downloading','approved') AND NOT EXISTS ({LIVE_DL})")["n"]}
             if snap != last:
                 yield f"data: {json.dumps(snap)}\n\n"
                 last = snap

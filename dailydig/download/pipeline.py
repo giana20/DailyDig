@@ -6,6 +6,7 @@ import json
 import logging
 import os
 
+from .. import activity
 from ..models import norm
 from . import files
 from .backends import DLRequest, DownloadError, RetryLater, get_backend  # noqa: F401  (RetryLater re-exported)
@@ -45,13 +46,20 @@ async def download_track(ctx, row_id: int) -> dict:
     row = ctx.db.one("SELECT * FROM playlist_tracks WHERE id=?", (row_id,))
     if not row:
         return {"skipped": "missing"}
-    if row["status"] not in ("pending", "failed", "approved"):
+    # "downloading" here means an earlier attempt died mid-way (restart, lost lease): resume it, or the row
+    # would stay "downloading" forever. Only one download job per row can exist (dedupe_key dl:<id>).
+    if row["status"] not in ("pending", "failed", "approved", "downloading"):
         return {"skipped": row["status"]}
+    pl = ctx.db.one("SELECT name FROM playlists WHERE id=?", (row["playlist_id"],))
+    activity.log(f"{row['artist']} - {row['title']}" + (f"  [{pl['name']}]" if pl else ""), phase="resolving")
     _set(ctx, row_id, status="downloading", error=None)
     try:
         return await _download(ctx, row)
     except RetryLater:
         _set(ctx, row_id, status="pending")
+        raise
+    except asyncio.CancelledError:
+        _set(ctx, row_id, status="pending")       # shutdown: the requeued job picks it up again
         raise
     except Exception as e:  # noqa: BLE001
         _set(ctx, row_id, status="failed", error=f"{type(e).__name__}: {e}"[:500])
@@ -64,7 +72,9 @@ async def _download(ctx, row) -> dict:
     mbid, amb = row["recording_mbid"], row["artist_mbid"]
 
     if not mbid:
+        activity.log("Looking up the MusicBrainz recording")
         r = await resolve_mbid(ctx, artist, title)
+        activity.log(f"MusicBrainz: {r['mbid']}" if r else "MusicBrainz: no recording found (no MBID tags)")
         if r:
             mbid, amb = r["mbid"], amb or r.get("artist_mbid")
             expected_s = expected_s or (r["duration_ms"] / 1000 if r.get("duration_ms") else None)
@@ -74,15 +84,20 @@ async def _download(ctx, row) -> dict:
     if not vid:
         async def search():
             return await ctx.ytm.search_songs(f"{artist} {title}", limit=5)
+        activity.log("Searching YouTube Music", phase="matching")
         results = await ctx.cache.get_or_fetch(f"ytm:search:{norm(artist)}|{norm(title)}", search, 6 * 3600)
         verdict = pick_best(title, artist, expected_s, results or [])
+        activity.log(f"{len(results or [])} results, best: {verdict.level} (score {verdict.score:.0f}/100)"
+                     + (f" -> {verdict.video_id}" if verdict.video_id else ""))
         match = json.dumps({"level": verdict.level, "score": round(verdict.score, 3), "reasons": verdict.reasons[:6]})
         if verdict.level == "reject":
+            activity.log("No confident match: " + "; ".join(verdict.reasons[:3]), phase="failed")
             _set(ctx, rid, status="failed", match_json=match,
                  error="no confident match: " + "; ".join(verdict.reasons)[:300])
             return {"status": "failed", "reasons": verdict.reasons}
         if verdict.level != "accept" or always_review(ctx):
             why = "; ".join(verdict.reasons)[:300]
+            activity.log(f"Sent to manual review ({verdict.level})", phase="review")
             _set(ctx, rid, status="review", video_id=verdict.video_id, match_json=match,
                  error=f"{verdict.level}: {why}" + (" (manual review on)" if verdict.level == "accept" else ""))
             return {"status": "review", "reasons": verdict.reasons}
@@ -91,12 +106,15 @@ async def _download(ctx, row) -> dict:
 
     req = DLRequest(video_id=vid, url=ctx.ytm.watch_url(vid), title=title, artist=artist, duration_s=expected_s,
                     recording_mbid=mbid, artist_mbid=amb, **_album_hint(ctx, artist, title, vid))
+    activity.log(f"Source: {req.url}", phase="downloading")
     path = await get_backend(ctx).download(req)
     if not path or not os.path.exists(path):
         raise DownloadError("download finished but no audio file was found")
 
+    activity.log("Checking the file (ffprobe, bitrate floor, duration)", phase="validating")
     ok, why = await asyncio.to_thread(files.validate, path, expected_s)
     if not ok:
+        activity.log(f"Rejected: {why}", phase="failed")
         try:
             os.remove(path)
         except OSError:
@@ -104,7 +122,9 @@ async def _download(ctx, row) -> dict:
         _set(ctx, rid, status="failed", error=f"post-validation: {why}")
         return {"status": "failed", "reason": why}
     tagged = await asyncio.to_thread(files.write_mbids, path, mbid, amb)
+    activity.log("MBID tags written" if tagged else "No MBID to tag")
     _set(ctx, rid, status="downloaded", file_path=path, error=None)
+    activity.log(f"Downloaded: {path}", phase="done")
     return {"status": "downloaded", "path": path, "tagged": tagged}
 
 

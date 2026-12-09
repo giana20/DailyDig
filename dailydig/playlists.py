@@ -20,7 +20,7 @@ from datetime import date, datetime
 
 from croniter import croniter
 
-from . import bandit
+from . import activity, bandit
 from .db import now
 from .generators import JUNK_TAGS, run_generators
 from .learning import load_ranker
@@ -281,18 +281,23 @@ async def build_playlist(ctx, playlist_id: int, *, rng: random.Random | None = N
     cfg = json.loads(row["config_json"] or "{}")
     rng = rng or random.Random()
     size = int(cfg.get("size", 25))
+    activity.log(f"Building {row['name']} ({size} tracks)", phase="loading taste profile")
     profile = await load_profile(ctx)
     summary: dict = {"playlist": row["name"], "size": size}
 
     if cfg.get("source") == "history":
+        activity.log("Picking from your listening history", phase="picking")
         picks = await _history_picks(ctx, profile, cfg, rng)
+        activity.log(f"{len(picks)} tracks picked")
         run_id = _persist(ctx, row, cfg, picks)
         summary.update(run_id=run_id, count=len(picks), tier="history")
         _finish(ctx, row)
         ctx.queue.enqueue("deliver_playlist", {"playlist_id": playlist_id}, dedupe_key=f"deliver:{playlist_id}")
         return summary
     if cfg.get("source") == "mix":
+        activity.log("Clustering your library into mixes", phase="picking")
         picks, info = await _mix_picks(ctx, profile, cfg, rng)
+        activity.log(f"{len(picks)} tracks picked")
         run_id = _persist(ctx, row, cfg, picks)
         summary.update(**info)
         summary.update(run_id=run_id, count=len(picks), tier=f"mix/{info.get('tier', '-')}")
@@ -307,13 +312,18 @@ async def build_playlist(ctx, playlist_id: int, *, rng: random.Random | None = N
     _finish(ctx, row)
     if picks:
         _enqueue_followups(ctx, row, cfg, run_id)
+        activity.log(f"Saved {len(picks)} tracks, downloads and delivery queued")
     return summary
 
 
 async def discover(ctx, profile: Profile, cfg: dict, names: list[str], size: int,
                    rng: random.Random) -> tuple[list[tuple[Scored, str]], dict]:
     """The discovery pipeline shared by regular playlists and the discovery share of Daily Mixes."""
+    activity.log(f"Running {len(names)} sources: {', '.join(names)}", phase="generating")
     cands, info = await run_generators(ctx, profile, names, cfg, rng)
+    for g, i in info.items():
+        activity.log(f"  {g}: {i['count']} candidates" + (f" (error: {i['error']})" if i.get("error") else ""))
+    activity.log(f"Scoring {len(cands)} candidates", phase="scoring")
     scored = merge(cands)
     tier_a(scored, profile, cfg.get("mode", "balanced"))
     ranker = load_ranker(ctx) if cfg.get("use_ml", True) else None
@@ -326,6 +336,8 @@ async def discover(ctx, profile: Profile, cfg: dict, names: list[str], size: int
     live = [g for g in names if any(g in s.generators for s in scored)]     # arms that produced something
     quotas = bandit.allocate(ctx.db, live, size, cfg.get("exploration", 0.2), rng) if live else {}
     picks = assemble(scored, size, quotas, one_per_artist=cfg.get("one_per_artist", True))
+    activity.log(f"{len(scored)} left after filters, picked {len(picks)} (ranker tier {'B' if ml_used else 'A'})",
+                 phase="assembling")
     _store_scores(ctx, profile.user, scored[:200], ml_used)
     return picks, {"generators": info, "quotas": quotas, "tier": "B" if ml_used else "A", "candidates": len(scored)}
 

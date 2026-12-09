@@ -7,7 +7,7 @@ import json
 import logging
 import uuid
 
-from . import bandit, cleanup, deliver, evaluation, learning, playlists, releases, scrobble, taste, trending
+from . import activity, bandit, cleanup, deliver, evaluation, learning, playlists, releases, scrobble, taste, trending
 from .db import now
 from .download import pipeline
 
@@ -134,25 +134,34 @@ class Runtime:
                 await asyncio.sleep(1.0)
                 continue
             hb = asyncio.create_task(self._heartbeat(job))
+            tok = activity.begin(self.ctx.db, job)
+            end_msg, end_phase = None, "done"
             try:
                 res = await HANDLERS[job.kind](self.ctx, job)
                 if isinstance(res, dict) and res.get("wait"):      # e.g. downloads still running
                     payload = {**job.payload, "waits": job.payload.get("waits", 0) + 1}
                     self.ctx.db.execute("UPDATE jobs SET payload=? WHERE id=?", (json.dumps(payload), job.id))
                     q.reschedule(job, float(res["wait"]))
+                    end_msg, end_phase = f"Waiting, next check in {float(res['wait']):.0f}s", "waiting"
                 else:
                     q.complete(job, res)
+                    end_msg = "Finished" + (f": {res['skipped']}" if isinstance(res, dict) and res.get("skipped") else "")
             except pipeline.RetryLater as e:
                 q.reschedule(job, e.delay)
+                end_msg, end_phase = f"Postponed {e.delay:.0f}s: {e}", "waiting"
             except Backoff as e:
                 q.fail(job, str(e), retry_in=e.delay)
+                end_msg, end_phase = f"Failed, retry in {e.delay:.0f}s: {e}", "failed"
             except asyncio.CancelledError:
+                end_msg, end_phase = "Interrupted (shutdown)", "interrupted"
                 raise
             except Exception as e:  # noqa: BLE001
                 log.exception("job %s (%s) failed", job.id, job.kind)
                 q.fail(job, f"{type(e).__name__}: {e}")
+                end_msg, end_phase = f"Failed: {type(e).__name__}: {e}", "failed"
             finally:
                 hb.cancel()
+                activity.end(tok, end_msg, phase=end_phase)
 
     async def _janitor(self) -> None:
         while not self._stop.is_set():
