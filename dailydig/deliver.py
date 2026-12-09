@@ -6,7 +6,7 @@ import logging
 import os
 import re
 
-from . import playlists
+from . import activity, playlists
 from .db import now  # noqa: F401
 
 log = logging.getLogger("dailydig.deliver")
@@ -44,12 +44,17 @@ async def deliver_playlist(ctx, playlist_id: int, waits: int = 0) -> dict:
         return {"delivered": 0}
     busy = [r for r in rows if r["status"] in ("pending", "downloading", "approved")]
     if busy and waits < MAX_WAITS:
+        activity.log(f"{pl['name']}: waiting for {len(busy)} download(s) to finish (check {waits + 1} of {MAX_WAITS})",
+                     phase="waiting for downloads")
         return {"wait": 30, "pending": len(busy)}
+    if busy:
+        activity.log(f"Gave up waiting after {MAX_WAITS} checks, delivering without {len(busy)} track(s)")
 
     cfg = json.loads(pl["config_json"] or "{}")
     mode = playlists.delivery_mode(cfg)
     ready = [r for r in rows if r["status"] in ("downloaded", "delivered", "library")]
     out: dict = {"tracks": len(ready), "waiting_on": len(busy), "delivery": mode}
+    activity.log(f"Delivering {pl['name']}: {len(ready)} tracks ({mode})", phase="delivering")
     nd = ctx.navidrome
     nd_ok = nd.configured and nd.enabled
     if mode == "m3u8" or not nd_ok:
@@ -58,11 +63,14 @@ async def deliver_playlist(ctx, playlist_id: int, waits: int = 0) -> dict:
             out["note"] = "Navidrome is not configured: library tracks cannot be delivered"
     try:
         if nd_ok and any(r["status"] == "downloaded" for r in ready):
+            activity.log("Navidrome: scanning the library for the new files")
             await nd.start_scan(wait=True)   # imports new files (and the m3u8, in m3u8 mode)
         if nd_ok and mode == "subsonic":
+            activity.log("Navidrome: syncing the playlist")
             out.update(await _sync_subsonic(ctx, pl["name"], ready))
     except Exception as e:  # noqa: BLE001
         out["navidrome_error"] = f"{type(e).__name__}: {e}"
+        activity.log(f"Navidrome error: {out['navidrome_error']}")
     ctx.db.execute("UPDATE playlist_tracks SET status='delivered' WHERE playlist_id=? AND status='downloaded'", (playlist_id,))
     return out
 

@@ -199,6 +199,51 @@
         letter-spacing: 0.4px;
         color: var(--mute);
       }
+      /* activity chip: ghost pill with a status dot, opens the Activity panel */
+      .act-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        background: transparent;
+        border: 1px solid var(--hairline);
+        border-radius: 9999px;
+        padding: 3px 12px;
+        color: var(--mute);
+        font: inherit;
+        font-size: 12px;
+        letter-spacing: 0.4px;
+        cursor: pointer;
+        transition: color 0.12s, border-color 0.12s;
+      }
+      .act-chip:hover {
+        color: var(--on-dark);
+        border-color: var(--hairline-strong);
+      }
+      .act-chip .warn {
+        color: var(--accent-yellow);
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--stone);
+        flex: none;
+      }
+      .dot.run {
+        background: var(--accent-green);
+        animation: pulse 1.6s ease-in-out infinite;
+      }
+      .dot.warn {
+        background: var(--accent-yellow);
+      }
+      .dot.bad {
+        background: var(--accent-red);
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.35;
+        }
+      }
       main {
         max-width: 1240px;
         margin: 0 auto;
@@ -566,6 +611,111 @@
         padding: 20px;
         width: min(720px, 100%);
       }
+      .modal.wide {
+        width: min(900px, 100%);
+      }
+      /* ---- activity panel ---- */
+      .act-sec {
+        color: var(--ash);
+        font-size: 12px;
+        font-weight: 500;
+        letter-spacing: 0.4px;
+        margin: 20px 0 6px;
+        display: flex;
+        gap: 8px;
+        align-items: baseline;
+      }
+      .act-job {
+        border-top: 1px solid var(--hairline-soft);
+        padding: 12px 0;
+      }
+      .act-job .head {
+        display: flex;
+        gap: 10px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .act-job .title {
+        color: var(--ink);
+        font-weight: 500;
+        min-width: 0;
+        overflow-wrap: anywhere;
+      }
+      .prog {
+        height: 4px;
+        background: var(--surface-card);
+        border-radius: 9999px;
+        overflow: hidden;
+        margin: 10px 0 4px;
+      }
+      .prog i {
+        display: block;
+        height: 100%;
+        background: var(--accent-blue);
+        border-radius: 9999px;
+        transition: width 0.4s;
+      }
+      .prog.indet i {
+        width: 30% !important;
+        animation: indet 1.4s ease-in-out infinite;
+      }
+      @keyframes indet {
+        from {
+          transform: translateX(-100%);
+        }
+        to {
+          transform: translateX(340%);
+        }
+      }
+      .log {
+        font-family: var(--mono);
+        font-size: 11.5px;
+        line-height: 1.6;
+        background: var(--canvas);
+        border: 1px solid var(--hairline);
+        border-radius: var(--r-md);
+        padding: 8px 10px;
+        margin-top: 8px;
+        max-height: 220px;
+        overflow: auto;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+        color: var(--body);
+      }
+      .log .t {
+        color: var(--ash);
+        margin-right: 8px;
+      }
+      .log .sep {
+        color: var(--mute);
+      }
+      .act-job details > summary {
+        cursor: pointer;
+        color: var(--mute);
+        font-size: 12px;
+        margin-top: 6px;
+        list-style: none;
+      }
+      .act-job details > summary::-webkit-details-marker {
+        display: none;
+      }
+      .act-job details > summary::before {
+        content: "▸ ";
+      }
+      .act-job details[open] > summary::before {
+        content: "▾ ";
+      }
+      .note-warn {
+        color: var(--accent-yellow);
+        font-size: 12px;
+        margin-top: 4px;
+      }
+      .act-stats {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 10px;
+      }
       .cand {
         border-top: 1px solid var(--hairline-soft);
         padding: 10px;
@@ -768,7 +918,11 @@
       <div class="bar">
         <div class="brand"><img src="/icon.svg" alt="" /><span>daily<b>dig</b></span></div>
         <nav id="nav"></nav>
-        <div class="chips" id="chips"></div>
+        <div class="chips" id="chips">
+          <button class="act-chip" id="actchip" title="What dailydig is doing right now">
+            <span class="dot"></span><span class="txt">idle</span>
+          </button>
+        </div>
       </div>
     </header>
     <main id="main"></main>
@@ -2085,6 +2239,262 @@
         return m && m[1];
       };
 
+      // ---- activity panel: what the workers are doing right now, what waits and why ----------------
+      const dur = (s) => {
+        s = Math.max(0, Math.round(s));
+        if (s < 60) return s + "s";
+        if (s < 3600) return Math.floor(s / 60) + "m " + (s % 60) + "s";
+        return Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m";
+      };
+      function logBox(prog, sticky) {
+        const lines = (prog && prog.lines) || [];
+        if (!lines.length) return null;
+        const t0 = lines[0][0];
+        const box = el(
+          "div",
+          { class: "log" },
+          lines.map(([t, m]) =>
+            el(
+              "div",
+              m.startsWith("──") ? { class: "sep" } : {},
+              el("span", { class: "t" }, new Date(t * 1000).toLocaleTimeString()),
+              m,
+            ),
+          ),
+        );
+        if (sticky) requestAnimationFrame(() => (box.scrollTop = box.scrollHeight));
+        return box;
+      }
+      function activityModal() {
+        if ($(".modal-back.activity")) return;
+        const back = el("div", {
+          class: "modal-back activity",
+          onclick: (e) => {
+            if (e.target === back) close();
+          },
+        });
+        const box = el("div", { class: "modal wide" });
+        back.append(box);
+        document.body.append(back);
+        const opened = new Set(); // <details> the user expanded survive the live refresh
+        const logScroll = {}; // job id -> user scrolled up in its log, don't yank it to the bottom
+        let timer, alive = true;
+        const onKey = (e) => e.key === "Escape" && close();
+        document.addEventListener("keydown", onKey);
+        function close() {
+          alive = false;
+          clearTimeout(timer);
+          document.removeEventListener("keydown", onKey);
+          back.remove();
+        }
+        const details = (key, label, content) => {
+          if (!content) return null;
+          const d = el("details", { open: opened.has(key) }, el("summary", {}, label), content);
+          d.addEventListener("toggle", () => (d.open ? opened.add(key) : opened.delete(key)));
+          return d;
+        };
+        function runningJob(j, now) {
+          const p = j.progress || {};
+          const since = p.started_at || j.updated_at;
+          const quiet = p.updated_at ? now - p.updated_at : 0;
+          const lease = j.lease_until && j.lease_until < now;
+          let bar = null;
+          if (["downloading", "converting"].includes(p.phase) || p.pct != null) {
+            const indet = p.pct == null || p.phase === "converting";
+            bar = el(
+              "div",
+              { class: "prog" + (indet ? " indet" : "") },
+              el("i", { style: "width:" + (p.pct || 0) + "%" }),
+            );
+          }
+          const lb = logBox(p, !logScroll[j.id]);
+          if (lb)
+            lb.addEventListener("scroll", () => {
+              logScroll[j.id] = lb.scrollTop + lb.clientHeight < lb.scrollHeight - 8;
+            });
+          return el(
+            "div",
+            { class: "act-job" },
+            el(
+              "div",
+              { class: "head" },
+              el("span", { class: "title grow" }, j.title),
+              p.phase ? el("span", { class: "pill " + (p.phase === "failed" ? "failed" : "downloading") }, p.phase) : null,
+            ),
+            el(
+              "div",
+              { class: "why" },
+              [
+                j.label,
+                j.playlist,
+                "attempt " + j.attempts + "/" + j.max_attempts,
+                "running for " + dur(now - since),
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+            bar,
+            p.detail || (p.pct != null && p.phase === "downloading")
+              ? el("div", { class: "why" }, (p.pct != null ? Math.round(p.pct) + "% · " : "") + (p.detail || ""))
+              : null,
+            lease
+              ? el("div", { class: "note-warn" }, "The worker stopped renewing this job; it will be requeued within 30s.")
+              : quiet > 180
+                ? el("div", { class: "note-warn" }, "No new progress for " + dur(quiet) + ". It may be stuck on the step above.")
+                : null,
+            lb,
+          );
+        }
+        function waitWhy(j, now) {
+          if (j.run_at > now + 1) {
+            const when = "starts in " + dur(j.run_at - now);
+            if (j.kind === "deliver_playlist" && j.waits) return when + " · waiting for its downloads (check " + j.waits + " of 40)";
+            if (j.error) return when + " · retry after: " + j.error;
+            return when;
+          }
+          return j.kind === "download_track" ? "waiting for a free worker" : "next up, waiting for a free worker";
+        }
+        function queuedJob(j, now) {
+          return el(
+            "div",
+            { class: "act-job" },
+            el(
+              "div",
+              { class: "head" },
+              el("span", { class: "title grow" }, j.title),
+              el("span", { class: "pill" }, j.label),
+            ),
+            el(
+              "div",
+              { class: "why" },
+              [j.playlist, waitWhy(j, now), j.attempts ? "attempt " + (j.attempts + 1) + "/" + j.max_attempts : null]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+            details("q" + j.id, "Log of the previous attempt", logBox(j.progress)),
+          );
+        }
+        function endedJob(j) {
+          const failed = j.state === "failed";
+          return el(
+            "div",
+            { class: "act-job" },
+            el(
+              "div",
+              { class: "head" },
+              el("span", { class: "title grow" }, j.title),
+              pill(failed ? "failed" : "ok"),
+            ),
+            el(
+              "div",
+              { class: "why" },
+              [j.label, j.playlist, ago(j.updated_at), failed && j.error ? j.error : null].filter(Boolean).join(" · "),
+            ),
+            details("e" + j.id, "Log", logBox(j.progress)),
+          );
+        }
+        function orphanRow(t, auto) {
+          const why =
+            t.status === "pending"
+              ? auto
+                ? "No download is scheduled for it."
+                : "Auto-download is off (DD_AUTO_DOWNLOAD), so nothing downloads it."
+              : "Its download was interrupted (restart or crash) and nothing is resuming it.";
+          return el(
+            "div",
+            { class: "act-job" },
+            el(
+              "div",
+              { class: "head" },
+              el("span", { class: "title grow" }, t.artist + " - " + t.title),
+              pill(t.status),
+              el(
+                "button",
+                {
+                  class: "b",
+                  onclick: async (e) => {
+                    e.target.disabled = true;
+                    try {
+                      await post("/tracks/" + t.id + "/retry");
+                      toast("Download queued");
+                      refresh();
+                    } catch (err) {
+                      toast(err.message);
+                      e.target.disabled = false;
+                    }
+                  },
+                },
+                "Download now",
+              ),
+            ),
+            el("div", { class: "why" }, [t.playlist, why].filter(Boolean).join(" · ")),
+          );
+        }
+        async function refresh() {
+          clearTimeout(timer);
+          let d;
+          try {
+            d = await api("/activity");
+          } catch (e) {
+            box.replaceChildren(el("b", {}, "Activity"), el("div", { class: "why" }, e.message));
+            if (alive) timer = setTimeout(refresh, 4000);
+            return;
+          }
+          if (!alive) return;
+          const now = d.now;
+          const tc = d.tracks || {};
+          const sec = (label, n, extra) =>
+            el("div", { class: "act-sec" }, el("span", {}, label), n != null ? el("span", {}, n) : null, extra || null);
+          const kids = [
+            el(
+              "div",
+              { class: "row" },
+              el("b", { class: "grow", style: "color:var(--ink);font-size:16px" }, "Activity"),
+              el("button", { class: "b", onclick: close }, "Close"),
+            ),
+            el(
+              "div",
+              { class: "why" },
+              d.workers + (d.workers === 1 ? " worker" : " workers") + " · " +
+                d.dl_concurrency + (d.dl_concurrency === 1 ? " download" : " downloads") + " at a time · updates live",
+            ),
+            el(
+              "div",
+              { class: "act-stats" },
+              ["pending", "downloading", "approved", "review", "failed"]
+                .filter((k) => tc[k])
+                .map((k) => el("span", { class: "pill " + k }, tc[k] + " " + k)),
+            ),
+            sec("Running now", d.running.length),
+            d.running.length
+              ? d.running.map((j) => runningJob(j, now))
+              : el("div", { class: "why", style: "padding:8px 0" }, "Nothing is running. All workers are idle."),
+          ];
+          if (d.queued.length) {
+            kids.push(sec("Queued", d.queued_total));
+            kids.push(d.queued.map((j) => queuedJob(j, now)));
+            if (d.queued_total > d.queued.length)
+              kids.push(el("div", { class: "why" }, "… and " + (d.queued_total - d.queued.length) + " more"));
+          }
+          if (d.orphans.length) {
+            kids.push(sec("Not moving", d.orphans.length, el("span", {}, "tracks marked in flight with no job behind them")));
+            kids.push(d.orphans.map((t) => orphanRow(t, d.auto_download)));
+          }
+          if (d.failed.length) {
+            kids.push(sec("Recently failed", d.failed.length));
+            kids.push(d.failed.map(endedJob));
+          }
+          if (d.done.length) {
+            kids.push(sec("Recently finished", null));
+            kids.push(d.done.map(endedJob));
+          }
+          box.replaceChildren(...kids.flat().filter(Boolean));
+          if (alive) timer = setTimeout(refresh, d.running.length || d.queued.length ? 1500 : 4000);
+        }
+        box.append(el("div", { class: "why" }, "Loading activity…"));
+        refresh();
+      }
+
       async function reviewModal(id) {
         const back = el("div", {
           class: "modal-back",
@@ -2299,6 +2709,7 @@
 
       nav();
       render();
+      $("#actchip").addEventListener("click", activityModal);
       window.addEventListener("hashchange", () => {
         const [h, q] = location.hash.slice(1).split("?");
         const pg = pageOf(h);
@@ -2314,9 +2725,16 @@
         es.onmessage = (e) => {
           const d = JSON.parse(e.data);
           const j = d.jobs || {};
-          $("#chips").textContent =
-            (j.running ? j.running + " running · " : "") +
-            (j.queued ? j.queued + " queued" : "idle");
+          const t = d.tracks || {};
+          const parts = [];
+          if (j.running) parts.push(j.running + " running");
+          if (j.queued) parts.push(j.queued + " queued");
+          if (t.downloading) parts.push(t.downloading + " downloading");
+          $("#actchip .txt").replaceChildren(
+            parts.join(" · ") || "idle",
+            d.stuck ? el("span", { class: "warn" }, " · " + d.stuck + " stuck") : "",
+          );
+          $("#actchip .dot").className = "dot" + (d.stuck ? " warn" : j.running ? " run" : "");
           if (["playlists", "downloader"].includes(cur) && !es._busy) {
             clearTimeout(es._t);
             es._t = setTimeout(render, 600);
