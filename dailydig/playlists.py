@@ -220,12 +220,14 @@ async def drop_library_tracks(ctx, scored: list[Scored], limit: int) -> list[Sco
 
     async def check(s: Scored) -> bool:
         async with sem:
-            key = f"nd:has:{norm(s.cand.artist)}|{norm(s.cand.title)}"
+            # v2: looser matching; the new prefix drops "not in library" answers cached by the old lookup.
+            key = f"nd:has2:{norm(s.cand.artist)}|{norm(s.cand.title)}"
 
             async def f():
-                return bool(await nd.find_song(s.cand.artist, s.cand.title))
+                # None (not found) is cached briefly, so a song another downloader adds shows up soon.
+                return True if await nd.find_song(s.cand.artist, s.cand.title) else None
             try:
-                return bool(await ctx.cache.get_or_fetch(key, f, 12 * 3600))
+                return bool(await ctx.cache.get_or_fetch(key, f, 12 * 3600, miss_ttl=2 * 3600, stale=0))
             except Exception:  # noqa: BLE001 - if Navidrome is down, don't block the build
                 return False
     have = await asyncio.gather(*[check(s) for s in head])
