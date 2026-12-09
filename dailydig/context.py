@@ -27,11 +27,12 @@ class Context:
         http = httpx.AsyncClient(headers={"User-Agent": settings.user_agent}, follow_redirects=True)
         ctx = cls(settings, db, JobQueue(db), Cache(db), http)
         from .navidrome import Navidrome
+        from .providers.charts import Charts
         from .providers.deezer import Deezer
         from .providers.listenbrainz import ListenBrainz
         from .providers.musicbrainz import MusicBrainz
         from .providers.ytm import YTM
-        for cls_ in (ListenBrainz, Deezer, MusicBrainz, YTM, Navidrome):
+        for cls_ in (ListenBrainz, Deezer, MusicBrainz, YTM, Navidrome, Charts):
             p = cls_(ctx)
             ctx.providers[p.name] = p
         # persisted provider toggles
@@ -62,6 +63,10 @@ class Context:
     @property
     def navidrome(self):
         return self.providers["navidrome"]
+
+    @property
+    def charts(self):
+        return self.providers["charts"]
 
     async def close(self) -> None:
         await self.http.aclose()

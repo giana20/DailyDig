@@ -57,6 +57,17 @@ class Navidrome(Provider):
                 best, best_s = s, sc
         return best if best_s >= 85 else None
 
+    async def artist_songs(self, artist: str, limit: int = 60) -> list[dict]:
+        """Library songs credited to `artist` (exact match after normalisation)."""
+        r = await self._api("search3", {"query": artist, "songCount": limit, "artistCount": 0, "albumCount": 0})
+        want = norm(artist)
+        return [s for s in ((r.get("searchResult3") or {}).get("song")) or []
+                if want in (norm(s.get("artist", "")), norm(s.get("albumArtist") or s.get("displayAlbumArtist") or ""))]
+
+    async def random_songs(self, size: int = 300) -> list[dict]:
+        r = await self._api("getRandomSongs", {"size": min(500, size)})
+        return ((r.get("randomSongs") or {}).get("song")) or []
+
     async def playlists(self) -> list[dict]:
         r = await self._api("getPlaylists")
         return ((r.get("playlists") or {}).get("playlist")) or []

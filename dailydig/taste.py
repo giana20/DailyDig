@@ -115,7 +115,7 @@ async def load_profile(ctx, *, max_seeds: int = 30) -> Profile:
     t = now()
     rows = ctx.db.query(
         "SELECT track_key, title, artist, artist_mbid, played_at FROM play_events WHERE user=? "
-        "ORDER BY played_at DESC LIMIT 20000", (user,))
+        "AND COALESCE(outcome,'completed')!='skipped' ORDER BY played_at DESC LIMIT 20000", (user,))
     p.total_plays = len(rows)
     weights: dict[str, dict] = {}
     for r in rows:

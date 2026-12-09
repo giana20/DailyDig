@@ -1,11 +1,13 @@
 """Hand playlists to Navidrome: M3U8 in the playlists folder + Subsonic createPlaylist."""
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
 
-from .db import now
+from . import playlists
+from .db import now  # noqa: F401
 
 log = logging.getLogger("dailydig.deliver")
 MAX_WAITS = 40          # x 30 s = 20 min of waiting for downloads before delivering what we have
@@ -25,7 +27,8 @@ def write_m3u8(ctx, name: str, rows: list) -> str | None:
     for r in items:
         secs = int((r["duration_ms"] or 0) / 1000) or -1
         lines.append(f"#EXTINF:{secs},{r['artist']} - {r['title']}")
-        lines.append(os.path.relpath(r["file_path"], ctx.settings.playlists_dir))
+        # forward slashes: Navidrome runs on Linux even when the playlist is written from Windows
+        lines.append(os.path.relpath(r["file_path"], ctx.settings.playlists_dir).replace(os.sep, "/"))
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -43,15 +46,41 @@ async def deliver_playlist(ctx, playlist_id: int, waits: int = 0) -> dict:
     if busy and waits < MAX_WAITS:
         return {"wait": 30, "pending": len(busy)}
 
+    cfg = json.loads(pl["config_json"] or "{}")
+    mode = playlists.delivery_mode(cfg)
     ready = [r for r in rows if r["status"] in ("downloaded", "delivered", "library")]
-    out: dict = {"tracks": len(ready), "waiting_on": len(busy)}
-    out["m3u8"] = write_m3u8(ctx, pl["name"], [r for r in ready if r["status"] != "library"])
+    out: dict = {"tracks": len(ready), "waiting_on": len(busy), "delivery": mode}
     nd = ctx.navidrome
-    if nd.configured and nd.enabled:
-        try:
-            if any(r["status"] == "downloaded" for r in ready):
-                await nd.start_scan(wait=True)   # scan imports the m3u8
-        except Exception as e:  # noqa: BLE001
-            out["navidrome_error"] = f"{type(e).__name__}: {e}"
+    nd_ok = nd.configured and nd.enabled
+    if mode == "m3u8" or not nd_ok:
+        out["m3u8"] = write_m3u8(ctx, pl["name"], [r for r in ready if r["status"] != "library"])
+        if mode == "subsonic":
+            out["note"] = "Navidrome is not configured: library tracks cannot be delivered"
+    try:
+        if nd_ok and any(r["status"] == "downloaded" for r in ready):
+            await nd.start_scan(wait=True)   # imports new files (and the m3u8, in m3u8 mode)
+        if nd_ok and mode == "subsonic":
+            out.update(await _sync_subsonic(ctx, pl["name"], ready))
+    except Exception as e:  # noqa: BLE001
+        out["navidrome_error"] = f"{type(e).__name__}: {e}"
     ctx.db.execute("UPDATE playlist_tracks SET status='delivered' WHERE playlist_id=? AND status='downloaded'", (playlist_id,))
     return out
+
+
+async def _sync_subsonic(ctx, name: str, rows: list) -> dict:
+    """Replace the Navidrome playlist `name` with these tracks, resolving song ids where unknown."""
+    nd, ids, missing = ctx.navidrome, [], 0
+    for r in rows:
+        sid = r["nd_song_id"]
+        if not sid:
+            song = await nd.find_song(r["artist"], r["title"])
+            sid = song.get("id") if song else None
+            if sid:
+                ctx.db.execute("UPDATE playlist_tracks SET nd_song_id=? WHERE id=?", (sid, r["id"]))
+        if sid:
+            ids.append(sid)
+        else:
+            missing += 1
+    if not ids:
+        return {"subsonic": None, "unresolved": missing}
+    return {"subsonic": await nd.sync_playlist(name, ids), "unresolved": missing}

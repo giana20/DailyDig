@@ -22,7 +22,10 @@ def test_ui_status_playlists(client):
     st = c.get("/api/status").json()
     assert st["configured"]["listenbrainz_user"] and {p["name"] for p in st["providers"]} >= {"listenbrainz", "deezer"}
     pls = c.get("/api/playlists").json()
-    assert [p["kind"] for p in pls] == ["daily_dig", "discover_weekly", "release_radar", "on_repeat"]
+    from dailydig.playlists import DEFAULTS
+    assert [p["kind"] for p in pls] == [d["kind"] for d in DEFAULTS]
+    assert {"trending_now", "daily_mix_1", "repeat_rewind", "fresh_finds", "artist_radio"} <= {p["kind"] for p in pls}
+    assert next(p for p in pls if p["kind"] == "replay_month")["delivery"] == "subsonic"
     pid = pls[0]["id"]
     r = c.patch(f"/api/playlists/{pid}", json={"schedule_cron": "0 7 * * *", "config": {"size": 12}})
     assert r.json()["cron"] == "0 7 * * *" and r.json()["config"]["size"] == 12

@@ -7,14 +7,15 @@ import json
 import logging
 import uuid
 
-from . import bandit, cleanup, deliver, learning, playlists, taste
+from . import bandit, cleanup, deliver, evaluation, learning, playlists, releases, scrobble, taste, trending
 from .db import now
 from .download import pipeline
 
 log = logging.getLogger("dailydig.runtime")
 
 # name -> cron. taste-sync also labels outcomes; training also decays the bandit.
-SYSTEM_JOBS = {"taste_sync": "7 * * * *", "train_ranker": "30 3 * * *", "cleanup": "30 4 * * *"}
+SYSTEM_JOBS = {"taste_sync": "7 * * * *", "train_ranker": "30 3 * * *", "cleanup": "30 4 * * *",
+               "charts_refresh": "40 */6 * * *", "release_calendar": "15 6 * * *", "eval_report": "0 5 * * 1"}
 
 
 async def h_build(ctx, job):
@@ -57,8 +58,39 @@ async def h_cleanup(ctx, job):
     return out
 
 
+async def h_charts(ctx, job):
+    return await trending.refresh(ctx)
+
+
+async def h_calendar(ctx, job):
+    return await releases.sync_calendar(ctx)
+
+
+async def h_eval(ctx, job):
+    return evaluation.run_report(ctx)
+
+
+class Backoff(Exception):
+    """Fail this attempt and retry after `delay` (burns an attempt, unlike RetryLater)."""
+    def __init__(self, delay: float, why: str):
+        super().__init__(why)
+        self.delay = delay
+
+
+async def h_scrobble(ctx, job):
+    try:
+        return await scrobble.forward(ctx, job.payload["sink"], job.payload["body"])
+    except (scrobble.ForwardError, OSError) as e:      # sink down: 1 min, 2, 4 ... capped at 2 h
+        raise Backoff(min(7200.0, 60 * 2 ** (job.attempts - 1)), f"{type(e).__name__}: {e}") from e
+    except Exception as e:  # noqa: BLE001 - httpx errors
+        if type(e).__module__.startswith("httpx"):
+            raise Backoff(min(7200.0, 60 * 2 ** (job.attempts - 1)), f"{type(e).__name__}: {e}") from e
+        raise
+
+
 HANDLERS = {"build_playlist": h_build, "download_track": h_download, "deliver_playlist": h_deliver,
-            "taste_sync": h_taste_sync, "train_ranker": h_train, "cleanup": h_cleanup}
+            "taste_sync": h_taste_sync, "train_ranker": h_train, "cleanup": h_cleanup, "charts_refresh": h_charts,
+            "release_calendar": h_calendar, "eval_report": h_eval, "scrobble_forward": h_scrobble}
 
 
 class Runtime:
@@ -104,6 +136,8 @@ class Runtime:
                     q.complete(job, res)
             except pipeline.RetryLater as e:
                 q.reschedule(job, e.delay)
+            except Backoff as e:
+                q.fail(job, str(e), retry_in=e.delay)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001

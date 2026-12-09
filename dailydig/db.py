@@ -69,7 +69,22 @@ CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS bandit(
   arm TEXT PRIMARY KEY, alpha REAL DEFAULT 1, beta REAL DEFAULT 1, updated_at REAL
 );
+-- releases announced for a future date; the release-calendar job adds them to Release Radar once out
+CREATE TABLE IF NOT EXISTS upcoming_releases(
+  release_key TEXT PRIMARY KEY, artist TEXT, album TEXT, artist_mbid TEXT, release_date TEXT,
+  confidence REAL, tags_json TEXT, added_at REAL, done_at REAL, result TEXT
+);
+CREATE TABLE IF NOT EXISTS eval_reports(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, created_at REAL, window_days INTEGER, metrics_json TEXT
+);
 """
+
+# Columns added after the first release. CREATE TABLE IF NOT EXISTS never alters an existing table, so
+# every new column on an old table must be listed here: (table, column, type).
+MIGRATIONS: list[tuple[str, str, str]] = [
+    ("playlist_tracks", "nd_song_id", "TEXT"),
+    ("playlist_tracks", "popularity", "REAL"),
+]
 
 
 class DB:
@@ -97,6 +112,10 @@ class DB:
     def init(self) -> None:
         with self.conn() as c:
             c.executescript(SCHEMA)
+            for table, col, typ in MIGRATIONS:
+                have = {r["name"] for r in c.execute(f"PRAGMA table_info({table})")}
+                if col not in have:
+                    c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
 
     # -- helpers ----------------------------------------------------------
     def execute(self, sql: str, params: Iterable[Any] = ()) -> int:
