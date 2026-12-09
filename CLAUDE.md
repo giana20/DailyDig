@@ -16,8 +16,8 @@ DD_CONFIG_DIR=./config DD_MUSIC_DIR=./music .venv/Scripts/python -m dailydig   #
 docker compose up -d --build                         # production-style run (needs .env, see .env.example)
 ```
 
-CI (`.github/workflows/docker.yml`) runs the tests, then builds and pushes `ghcr.io/giana20/dailydig` (amd64+arm64) on push to
-`main` (the image job needs the test job).
+CI (`.github/workflows/docker.yml`) runs the tests on PRs to `main`; on push to `main` or a tag it also builds and pushes `ghcr.io/giana20/dailydig` (amd64+arm64)
+(the image job needs the test job).
 
 ## Architecture
 
