@@ -3,12 +3,42 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import secrets
 
 from rapidfuzz import fuzz
 
 from .models import norm
 from .providers.base import Provider, ProviderError
+
+
+_ARTIST_SPLIT = re.compile(r"\s*(?:,|;|/|&|\+|\bx\b|\band\b|\bfeat\b\.?|\bft\b\.?|\bfeaturing\b|\bwith\b|\bcon\b)\s*",
+                           re.I)
+
+
+def _artist_names(song: dict) -> set[str]:
+    """Every normalised artist name a library song is credited to (track artist, album artist, each split part)."""
+    raw = [song.get("artist"), song.get("albumArtist"), song.get("displayArtist"), song.get("displayAlbumArtist")]
+    raw += [a.get("name") for a in (song.get("artists") or []) if isinstance(a, dict)]
+    out: set[str] = set()
+    for r in raw:
+        if not r:
+            continue
+        out.add(norm(r))
+        out.update(norm(p) for p in _ARTIST_SPLIT.split(r) if p and p.strip())
+    out.discard("")
+    return out
+
+
+def song_match(song: dict, n_artist: str, n_title: str) -> float:
+    """0-100 score that a library song is the wanted track. Inputs are already `norm()`ed, which drops
+    bracketed parts and "feat." tails, so "Title (con X, Y) ≠" and "Title" compare equal."""
+    t = fuzz.ratio(norm(song.get("title", "")), n_title)
+    if t < 80:
+        return 0.0
+    names = _artist_names(song)
+    a = max((fuzz.ratio(x, n_artist) for x in names), default=0.0)
+    return t * 0.6 + a * 0.4
 
 
 class Navidrome(Provider):
@@ -48,14 +78,26 @@ class Navidrome(Provider):
         return ((r.get("starred2") or {}).get("song")) or []
 
     async def find_song(self, artist: str, title: str) -> dict | None:
-        r = await self._api("search3", {"query": f"{artist} {title}", "songCount": 10, "artistCount": 0, "albumCount": 0})
-        best, best_s = None, 0.0
-        for s in ((r.get("searchResult3") or {}).get("song")) or []:
-            sc = (fuzz.ratio(norm(s.get("title", "")), norm(title)) * 0.6 +
-                  fuzz.ratio(norm(s.get("artist", "")), norm(artist)) * 0.4)
-            if sc > best_s:
-                best, best_s = s, sc
-        return best if best_s >= 85 else None
+        """Best library match for artist/title, or None. Navidrome's search3 only returns songs containing every
+        query word, so a library copy tagged differently (no "(con X)" in the title, artist "A, B", symbols)
+        would be missed by one literal query: try progressively looser queries and score the hits ourselves."""
+        n_artist, n_title = norm(artist), norm(title)
+        queries = [f"{artist} {title}", f"{n_artist} {n_title}", n_title]
+        seen: set[str] = set()
+        for q in queries:
+            q = q.strip()
+            if len(q) < 3 or q in seen:
+                continue
+            seen.add(q)
+            r = await self._api("search3", {"query": q, "songCount": 20, "artistCount": 0, "albumCount": 0})
+            best, best_s = None, 0.0
+            for s in ((r.get("searchResult3") or {}).get("song")) or []:
+                sc = song_match(s, n_artist, n_title)
+                if sc > best_s:
+                    best, best_s = s, sc
+            if best is not None and best_s >= 85:
+                return best
+        return None
 
     async def artist_songs(self, artist: str, limit: int = 60) -> list[dict]:
         """Library songs credited to `artist` (exact match after normalisation)."""

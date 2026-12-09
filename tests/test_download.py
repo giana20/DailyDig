@@ -273,3 +273,35 @@ async def test_match_verdict_recorded_and_viewed(ctx, settings, fake_dl):
     t = next(x for x in playlists.tracks_view(ctx, pid) if x["id"] == rev_id)
     assert t["state"] == "ready" and t["match"] == {"level": "manual"} and "manual_pick" in t["flags"]
     assert ctx.db.one("SELECT 1 FROM jobs WHERE kind='deliver_playlist' AND dedupe_key=?", (f"deliver:{pid}",))
+
+
+async def test_navidrome_find_song_tolerates_tag_differences(ctx, settings):
+    """A library copy tagged differently (no "(con ...)", symbols, multi-artist) must still be found."""
+    settings.navidrome_url, settings.navidrome_user, settings.navidrome_pass = "http://nd.test", "u", "p"
+    library = [{"id": "m1", "title": "NON MI RICONOSCO ≠", "artist": "MACE, Salmo, centomilacarie"},
+               {"id": "x1", "title": "Something Else", "artist": "MACE"}]
+    queries = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        q = req.url.params.get("query", "")
+        queries.append(q)
+        words = [w for w in q.lower().split() if w]
+        # emulate Navidrome: every query word must appear in title or artist
+        hits = [s for s in library if all(w in (s["title"] + " " + s["artist"]).lower() for w in words)]
+        return httpx.Response(200, json={"subsonic-response": {"status": "ok", "searchResult3": {"song": hits}}})
+    ctx.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    nd = ctx.navidrome
+    hit = await nd.find_song("MACE", "NON MI RICONOSCO ≠ (con centomilacarie, Salmo)")
+    assert hit and hit["id"] == "m1"
+    assert len(queries) > 1                 # the literal query found nothing, a looser one did
+    assert await nd.find_song("MACE", "Totally Different Song") is None
+    assert await nd.find_song("Someone Else", "NON MI RICONOSCO") is None
+
+
+def test_song_match_scoring():
+    from dailydig.models import norm
+    from dailydig.navidrome import song_match
+    s = {"title": "Halo (Live)", "artist": "Beyoncé feat. Someone"}
+    assert song_match(s, norm("Beyonce"), norm("Halo")) >= 85
+    assert song_match(s, norm("Beyonce"), norm("Single Ladies")) == 0
+    assert song_match({"title": "Halo", "artist": "Other"}, norm("Beyonce"), norm("Halo")) < 85
