@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS eval_reports(
 MIGRATIONS: list[tuple[str, str, str]] = [
     ("playlist_tracks", "nd_song_id", "TEXT"),
     ("playlist_tracks", "popularity", "REAL"),
+    ("playlist_tracks", "match_json", "TEXT"),     # matcher verdict {level, score, reasons} or {level: manual}
 ]
 
 

@@ -98,6 +98,65 @@ DEFAULTS: list[dict] = [
 ]
 GENRE_RADAR_CRON = "0 6 * * 0"
 
+# One-line pitch per kind, shown in the UI. Kept out of DEFAULTS/config so existing DBs get them too.
+DESCRIPTIONS: dict[str, str] = {
+    "daily_dig": "Your daily shovel into the unknown: fresh picks every morning, tuned by what you actually play.",
+    "discover_weekly": "The weekly deeper dig: lesser-known tracks from further down the rabbit hole, never repeated.",
+    "release_radar": "Friday's new-music drop: the latest releases from the artists you already love.",
+    "on_repeat": "The songs you can't stop playing right now: your heaviest rotation of the last 30 days.",
+    "fresh_finds": "Brand-new releases from artists you've never heard, but probably should.",
+    "repeat_rewind": "Remember these? Your old obsessions from a few months back that have gone quiet.",
+    "time_capsule": "What you were playing this time last year, sealed and delivered every season.",
+    "replay_month": "Last month's soundtrack: your most-played songs, ranked.",
+    "replay_year": "Your year so far in 100 songs, counted play by play.",
+    "rediscover": "Forgotten favourites you haven't touched in a year, plus library tracks you never pressed play on.",
+    "trending_now": "What the world is streaming today: Spotify, Apple Music, YouTube Music and Deezer charts in one.",
+    "trending_for_you": "The charts through your filter: only the hits you might actually like.",
+    "viral_radar": "Climbing fast: the songs shooting up the charts before everyone knows them.",
+    "taste_twin_gems": "Hidden gems from the listeners whose taste is scarily close to yours.",
+    "label_scene": "Six degrees of your favourite artists: side projects, collaborators and label-mates.",
+    "deep_cuts": "Beyond the greatest hits: album tracks and B-sides from the artists you love.",
+    "artist_radio": "One artist, one rabbit hole: start it from Artist radio and choose how obscure it gets.",
+}
+
+
+_ORDINALS = ["", "", "second", "third", "fourth", "fifth", "sixth"]
+
+
+def _names(names: list[str], total: int) -> str:
+    if total > len(names):
+        return ", ".join(names) + " and more"
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def describe_mix(index: int, label: str | None = None, artists: list[str] | None = None,
+                 n_artists: int | None = None) -> str:
+    """Daily Mix N = the N-th biggest taste cluster; once built, name its genre and lead artists."""
+    tail = "plus a few new faces that fit right in."
+    if label and artists:
+        others = [a for a in artists if a.lower() != label.lower()]
+        total = n_artists or len(artists)
+        if len(others) == len(artists):                         # label is a genre tag
+            return f"Your {label} side: {_names(artists[:3], total)}, {tail}"
+        if others:                                              # untagged cluster: labelled by its lead artist
+            return f"Everything orbiting {label}: {_names(others[:3], total - 1)}, {tail}"
+        return f"All about {label}: deep in their catalogue, {tail}"
+    if label:                                                   # built before artists were recorded
+        return f"Your {label} side on loop: mostly songs you know, {tail}"
+    which = "Your main sound" if index <= 1 else f"Your {_ORDINALS[min(index, 6)]} biggest taste cluster"
+    return f"{which} on loop: mostly songs you know, {tail} Its genre and artists are picked on the first build."
+
+
+def describe(kind: str, cfg: dict | None = None, mix: dict | None = None) -> str:
+    if kind.startswith("genre:"):
+        g = (cfg or {}).get("genre") or kind.split(":", 1)[1]
+        return f"Your weekly {g} fix: new and classic {g} picks that fit the rest of your taste."
+    if kind.startswith("daily_mix_"):
+        m = mix or {}
+        return describe_mix(int((cfg or {}).get("mix_index") or kind.rsplit("_", 1)[1]),
+                            m.get("label"), m.get("artists"), m.get("n_artists"))
+    return DESCRIPTIONS.get(kind, "")
+
 
 def next_run(cron: str, base: float | None = None) -> float:
     return croniter(cron, datetime.fromtimestamp(base or now())).get_next(float)
@@ -477,6 +536,8 @@ async def _mix_picks(ctx, profile: Profile, cfg: dict, rng: random.Random) -> tu
         if di < len(disc):
             picks.append(disc[di]); di += 1
     ctx.db.kv_set(f"mix_label:{idx + 1}", cl["label"])
+    ctx.db.kv_set(f"mix_info:{idx + 1}", {"label": cl["label"], "artists": [a["name"] for a in cl["artists"][:4]],
+                                          "n_artists": len(cl["artists"])})
     return picks[:size], {"label": cl["label"], "library": len(lib), "discovery": len(disc), **info}
 
 
@@ -529,11 +590,57 @@ def _enqueue_followups(ctx, row, cfg: dict, run_id: str) -> None:
     ctx.queue.enqueue("deliver_playlist", {"playlist_id": pid, "waits": 0}, run_at=now() + 30, dedupe_key=f"deliver:{pid}")
 
 
+# ---- read model for the UI ---------------------------------------------------------------------------
+# Every playlist_tracks.status folds into one of these buckets so the UI can say, per playlist, what is
+# ready, still in flight, waiting on the user, broken, or gone.
+STATE_OF = {"downloaded": "ready", "delivered": "ready", "promoted": "ready", "library": "ready",
+            "pending": "working", "downloading": "working", "approved": "working",
+            "review": "unsure", "failed": "failed", "expired": "gone"}
+STATES = ("ready", "working", "unsure", "failed", "gone")
+
+
+def track_view(r) -> dict:
+    """One playlist_tracks row as the UI shows it: raw fields + state bucket + match confidence + flags."""
+    d = dict(r)
+    d["state"] = STATE_OF.get(d["status"], "working")
+    try:
+        d["match"] = json.loads(d.pop("match_json", None) or "null")
+    except ValueError:
+        d["match"] = None
+    flags = []
+    if d["status"] != "library":
+        if not d.get("recording_mbid"):
+            flags.append("no_mbid")          # file can't be MBID-tagged: weaker identity in Navidrome
+        m = d["match"] or {}
+        if d["state"] == "ready" and m.get("level") == "manual":
+            flags.append("manual_pick")
+        if d["state"] == "ready" and m.get("level") == "accept" and (
+                (m.get("score") or 0) < 90 or any("no duration" in x for x in m.get("reasons") or [])):
+            flags.append("weak_match")       # auto-accepted, but only just: worth a listen to confirm
+    d["flags"] = flags
+    return d
+
+
+_TRACK_COLS = ("id,position,title,artist,reason,score,status,generator,file_path,error,video_id,recording_mbid,"
+               "nd_song_id,in_library,added_at,run_id,match_json")
+
+
+def tracks_view(ctx, playlist_id: int) -> list[dict]:
+    rows = ctx.db.query(f"SELECT {_TRACK_COLS} FROM playlist_tracks WHERE playlist_id=? AND status!='retired' "
+                        "ORDER BY position", (playlist_id,))
+    return [track_view(r) for r in rows]
+
+
 def current_tracks(ctx, kind: str) -> list[dict]:
     pl = ctx.db.one("SELECT id FROM playlists WHERE kind=?", (kind,))
-    if not pl:
-        return []
-    rows = ctx.db.query(
-        "SELECT id,position,title,artist,reason,score,status,generator,file_path,error FROM playlist_tracks "
-        "WHERE playlist_id=? AND status!='retired' ORDER BY position", (pl["id"],))
-    return [dict(r) for r in rows]
+    return tracks_view(ctx, pl["id"]) if pl else []
+
+
+def state_counts(ctx) -> dict[int, dict[str, int]]:
+    """{playlist_id: {state: n}} for every playlist's current (non-retired) tracks, in one query."""
+    out: dict[int, dict[str, int]] = {}
+    for r in ctx.db.query("SELECT playlist_id, status, COUNT(*) n FROM playlist_tracks WHERE status!='retired' "
+                          "GROUP BY playlist_id, status"):
+        b = out.setdefault(r["playlist_id"], dict.fromkeys(STATES, 0))
+        b[STATE_OF.get(r["status"], "working")] += r["n"]
+    return out

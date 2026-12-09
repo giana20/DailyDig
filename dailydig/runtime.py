@@ -30,7 +30,15 @@ async def h_build(ctx, job):
 
 
 async def h_download(ctx, job):
-    return await pipeline.download_track(ctx, job.payload["id"])
+    res = await pipeline.download_track(ctx, job.payload["id"])
+    if res.get("status") == "downloaded":
+        # A late download (manual approve / retry after the playlist went out) must still reach the playlist.
+        # Deduped, and deliver_playlist itself waits while other downloads of the playlist are running.
+        r = ctx.db.one("SELECT playlist_id FROM playlist_tracks WHERE id=?", (job.payload["id"],))
+        if r:
+            ctx.queue.enqueue("deliver_playlist", {"playlist_id": r["playlist_id"], "waits": 0},
+                              run_at=now() + 30, dedupe_key=f"deliver:{r['playlist_id']}")
+    return res
 
 
 async def h_deliver(ctx, job):

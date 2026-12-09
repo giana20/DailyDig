@@ -164,6 +164,14 @@ async def test_daily_mix(ctx, monkeypatch):
     assert res["label"] == "electronic" and len(rows) == 6
     assert {r["artist"] for r in rows} == {"Burial", "Four Tet"} and all(r["status"] == "library" for r in rows)
     assert all(r["nd_song_id"] for r in rows)
+    # each mix describes its own cluster once built; unbuilt ones say which cluster they will take
+    info = ctx.db.kv_get("mix_info:2")
+    assert playlists.describe("daily_mix_2", {"mix_index": 2}, info) ==         "Your electronic side: Burial and Four Tet, plus a few new faces that fit right in."
+    assert playlists.describe("daily_mix_1", {"mix_index": 1}).startswith("Your main sound on loop")
+    assert playlists.describe("daily_mix_3", {"mix_index": 3}).startswith("Your third biggest taste cluster")
+    assert playlists.describe("daily_mix_4", {"mix_index": 4}, {"label": "Burial", "artists": ["Burial"]})         .startswith("All about Burial")
+    assert "Everything orbiting Burial: Four Tet and Loraine James, plus" in playlists.describe(
+        "daily_mix_4", {"mix_index": 4}, {"label": "Burial", "artists": ["Burial", "Four Tet", "Loraine James"]})
 
 
 async def test_subsonic_delivery(ctx, monkeypatch):

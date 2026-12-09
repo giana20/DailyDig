@@ -26,6 +26,7 @@ def test_ui_status_playlists(client):
     assert [p["kind"] for p in pls] == [d["kind"] for d in DEFAULTS]
     assert {"trending_now", "daily_mix_1", "repeat_rewind", "fresh_finds", "artist_radio"} <= {p["kind"] for p in pls}
     assert next(p for p in pls if p["kind"] == "replay_month")["delivery"] == "subsonic"
+    assert all(p["description"] for p in pls)                                    # every kind has a pitch
     pid = pls[0]["id"]
     r = c.patch(f"/api/playlists/{pid}", json={"schedule_cron": "0 7 * * *", "config": {"size": 12}})
     assert r.json()["cron"] == "0 7 * * *" and r.json()["config"]["size"] == 12
@@ -71,3 +72,26 @@ async def test_scheduler_tick_enqueues(ctx):
     await rt.tick()      # second tick must not double-enqueue
     kinds = [r["kind"] for r in ctx.db.query("SELECT kind FROM jobs")]
     assert kinds.count("build_playlist") == 1 and {"taste_sync", "train_ranker", "cleanup"} <= set(kinds)
+
+
+
+def test_overview_and_retry_failed(client):
+    c, _ = client
+    ctx = api_mod.app.state.ctx
+    pid = next(p["id"] for p in c.get("/api/playlists").json() if p["kind"] == "daily_dig")
+    t = time.time()
+    for i, (st, err) in enumerate([("delivered", None), ("review", "verify: duration off by 13s"),
+                                   ("failed", "no confident match"), ("failed", "post-validation: bad"),
+                                   ("retired", None)]):
+        ctx.db.insert("INSERT INTO playlist_tracks(playlist_id,track_key,position,title,artist,status,error,added_at) "
+                      "VALUES(?,?,?,?,?,?,?,?)", (pid, f"k{i}", i, f"T{i}", "A", st, err, t))
+    ov = next(p for p in c.get("/api/overview").json() if p["id"] == pid)
+    assert ov["states"] == {"ready": 1, "working": 0, "unsure": 1, "failed": 2, "gone": 0}
+    assert ov["total"] == 4 and ov["building"] is False
+    tr = c.get(f"/api/playlists/{pid}/tracks").json()
+    assert [x["state"] for x in tr] == ["ready", "unsure", "failed", "failed"]     # retired rows hidden
+    assert c.post(f"/api/playlists/{pid}/retry_failed").json() == {"retried": 2}
+    ov = next(p for p in c.get("/api/overview").json() if p["id"] == pid)
+    assert ov["states"]["failed"] == 0 and ov["states"]["working"] == 2
+    assert c.post(f"/api/playlists/{pid}/build").json()["queued"]
+    assert next(p for p in c.get("/api/overview").json() if p["id"] == pid)["building"] is True

@@ -238,3 +238,38 @@ async def test_default_downloads_into_library_and_never_expires(ctx, settings, m
 
 async def _async(v):
     return v
+
+
+async def test_match_verdict_recorded_and_viewed(ctx, settings, fake_dl):
+    """The playlist viewer shows how sure the matcher was: accept/verify/manual + flags."""
+    from dailydig import playlists
+    from dailydig.runtime import h_download
+    results = {"Souvlaki Space Dust": [{"video_id": "ok1", "title": "Souvlaki Space Dust", "artists": ["Slowdive"],
+                                        "duration_s": 200}],
+               "Alison": [{"video_id": "v9", "title": "Alison", "artists": ["Slowdive"], "duration_s": 213}]}
+
+    async def search(q, limit=5):
+        return next(v for k, v in results.items() if k in q)
+    ctx.ytm.search_songs = search
+    ctx.mb.enabled = False            # the second row stays without an MBID
+    pid, ok_id = await seed_row(ctx)
+    rev_id = ctx.db.insert(
+        "INSERT INTO playlist_tracks(playlist_id,track_key,position,title,artist,duration_ms,status,added_at) "
+        "VALUES(?,?,1,'Alison','Slowdive',200000,'pending',?)", (pid, "n:slowdive|alison", time.time()))
+    assert (await pipeline.download_track(ctx, ok_id))["status"] == "downloaded"
+    assert (await pipeline.download_track(ctx, rev_id))["status"] == "review"
+
+    view = {t["id"]: t for t in playlists.tracks_view(ctx, pid)}
+    assert view[ok_id]["state"] == "ready" and view[ok_id]["match"]["level"] == "accept"
+    assert view[ok_id]["flags"] == []
+    assert view[rev_id]["state"] == "unsure" and view[rev_id]["match"]["level"] == "verify"
+    assert "no_mbid" in view[rev_id]["flags"]
+    assert playlists.state_counts(ctx)[pid] == {"ready": 1, "working": 0, "unsure": 1, "failed": 0, "gone": 0}
+
+    # manual approve -> download via the job handler -> marked as the user's pick, and re-delivery is queued
+    assert pipeline.approve(ctx, rev_id)
+    job = type("J", (), {"payload": {"id": rev_id}})()
+    assert (await h_download(ctx, job))["status"] == "downloaded"
+    t = next(x for x in playlists.tracks_view(ctx, pid) if x["id"] == rev_id)
+    assert t["state"] == "ready" and t["match"] == {"level": "manual"} and "manual_pick" in t["flags"]
+    assert ctx.db.one("SELECT 1 FROM jobs WHERE kind='deliver_playlist' AND dedupe_key=?", (f"deliver:{pid}",))

@@ -219,6 +219,11 @@
         color: var(--mu);
         font-size: 12px;
       }
+      .desc {
+        font-size: 13px;
+        opacity: 0.85;
+        margin: 2px 0 3px;
+      }
       .pill {
         font-size: 11px;
         padding: 2px 8px;
@@ -395,6 +400,166 @@
         border-radius: 8px;
         padding: 10px;
       }
+      /* ---- playlist viewer ---- */
+      .pv {
+        display: grid;
+        grid-template-columns: 270px 1fr;
+        gap: 14px;
+        align-items: start;
+      }
+      .pl-list {
+        position: sticky;
+        top: 70px;
+        max-height: calc(100vh - 90px);
+        overflow: auto;
+        padding: 8px;
+      }
+      .pl-list .grp {
+        color: var(--mu);
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.05em;
+        margin: 12px 6px 4px;
+      }
+      .pl-list .grp:first-child {
+        margin-top: 2px;
+      }
+      .pl-item {
+        display: block;
+        width: 100%;
+        text-align: left;
+        background: none;
+        border: 0;
+        color: var(--tx);
+        font: inherit;
+        padding: 7px 8px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      .pl-item:hover {
+        background: var(--sf2);
+      }
+      .pl-item.on {
+        background: var(--sf2);
+        box-shadow: inset 3px 0 0 var(--ac);
+      }
+      .pl-item.dim {
+        opacity: 0.5;
+      }
+      .pl-item .nm {
+        display: flex;
+        gap: 6px;
+        align-items: center;
+      }
+      .pl-item .nm span:first-child {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 0 7px;
+        border-radius: 99px;
+        background: color-mix(in srgb, var(--warn) 22%, transparent);
+        color: var(--warn);
+      }
+      .badge.bad {
+        background: color-mix(in srgb, var(--bad) 22%, transparent);
+        color: var(--bad);
+      }
+      .stack {
+        display: flex;
+        height: 5px;
+        border-radius: 9px;
+        overflow: hidden;
+        background: var(--sf2);
+        margin-top: 5px;
+      }
+      .stack.big {
+        height: 8px;
+        margin: 12px 0;
+      }
+      .stack i {
+        display: block;
+        height: 100%;
+      }
+      .st-ready { background: var(--ok); }
+      .st-working { background: var(--mu); }
+      .st-unsure { background: var(--warn); }
+      .st-failed { background: var(--bad); }
+      .st-gone { background: var(--bd); }
+      .dot {
+        display: inline-block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        margin-right: 6px;
+      }
+      .fchips {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+      .fchip {
+        background: var(--sf2);
+        border: 1px solid var(--bd);
+        color: var(--tx);
+        border-radius: 99px;
+        padding: 4px 11px;
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+      }
+      .fchip.on {
+        border-color: var(--ac);
+      }
+      .fchip:disabled {
+        opacity: 0.4;
+        cursor: default;
+      }
+      .trk.v {
+        grid-template-columns: 28px 1fr auto auto;
+      }
+      .trk.unsure {
+        box-shadow: inset 3px 0 0 var(--warn);
+      }
+      .trk.failed {
+        box-shadow: inset 3px 0 0 var(--bad);
+      }
+      .match {
+        font-size: 12px;
+        margin-top: 2px;
+      }
+      .flag {
+        font-size: 10px;
+        padding: 1px 6px;
+        border-radius: 99px;
+        border: 1px solid var(--bd);
+        color: var(--mu);
+        margin-left: 6px;
+        white-space: nowrap;
+      }
+      .acts {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        max-width: 200px;
+      }
+      @media (max-width: 760px) {
+        .pv {
+          grid-template-columns: 1fr;
+        }
+        .pl-list {
+          position: static;
+          max-height: 240px;
+        }
+        .acts {
+          max-width: 110px;
+        }
+      }
       .pill.accept {
         color: var(--ok);
       }
@@ -494,9 +659,11 @@
         return e;
       }
 
-      const pages = { today, playlists, trending, providers, downloader, scrobblers, taste, system };
+      const pages = { playlists: viewer, schedules, trending, providers, downloader, scrobblers, taste, system };
+      const OLD_PAGES = { today: "playlists" };      // old bookmarks
+      const pageOf = (h) => OLD_PAGES[h] || h;
       const [hashPage, hashQuery] = location.hash.slice(1).split("?");
-      let cur = pages[hashPage] ? hashPage : "today";
+      let cur = pages[pageOf(hashPage)] ? pageOf(hashPage) : "playlists";
       if (hashQuery && hashQuery.startsWith("error=")) setTimeout(() => toast(decodeURIComponent(hashQuery.slice(6))), 300);
       function nav() {
         const n = $("#nav");
@@ -541,38 +708,172 @@
         }
       }
 
-      async function today() {
-        const [d, st] = await Promise.all([api("/today"), api("/status")]);
-        const root = el("div");
-        root.append(
+      // ---- Playlists: every playlist, every track, and how sure DailyDig is about each one ----------
+      const STATE_META = {
+        ready: ["Ready", "Downloaded, verified and in the playlist (or already in your library)"],
+        working: ["In progress", "Queued or downloading"],
+        unsure: ["Needs review", "DailyDig is not sure the video is the right recording: pick it yourself"],
+        failed: ["Failed", "No acceptable match, or the download or file check failed"],
+        gone: ["Expired", "Removed from disk after the expiry window"],
+      };
+      const STATE_ORDER = ["ready", "working", "unsure", "failed", "gone"];
+      const FLAGS = {
+        no_mbid: ["no MBID", "No MusicBrainz id: the file is not MBID-tagged, so Navidrome matches it by name only"],
+        weak_match: ["weak match", "Auto-accepted, but only just: give it a listen to confirm it is the right recording"],
+        manual_pick: ["your pick", "You chose this video in review"],
+      };
+      let selPl = null,
+        plFilter = "all";
+      try {
+        selPl = +localStorage.getItem("dd_pl") || null;
+      } catch {}
+      function openPlaylist(id, filter) {
+        selPl = id;
+        plFilter = filter || "all";
+        try {
+          localStorage.setItem("dd_pl", id);
+        } catch {}
+        if (cur !== "playlists") {
+          cur = "playlists";
+          location.hash = "playlists";
+          nav();
+        }
+        render();
+      }
+      function stackBar(states, total, big) {
+        const b = el("div", { class: "stack" + (big ? " big" : "") });
+        if (total)
+          STATE_ORDER.forEach(
+            (s) =>
+              states[s] &&
+              b.append(
+                el("i", {
+                  class: "st-" + s,
+                  style: "width:" + (100 * states[s]) / total + "%",
+                  title: STATE_META[s][0] + ": " + states[s],
+                }),
+              ),
+          );
+        return b;
+      }
+      const act = (p, okMsg) =>
+        p
+          .then(() => {
+            toast(okMsg);
+            render();
+          })
+          .catch((e) => toast(e.message));
+
+      function matchLine(t) {
+        const m = t.match || {};
+        const line = (txt, color) =>
+          el("div", { class: "match" + (color ? "" : " why"), style: color ? "color:var(" + color + ")" : null }, txt);
+        if (t.status === "library") return line("Already in your library");
+        if (t.state === "failed") return line(t.error || "Failed", "--bad");
+        if (t.state === "unsure")
+          return line("Not sure about the match. " + (t.error || (m.reasons || []).join("; ")), "--warn");
+        if (t.state === "gone") return line("Expired and removed from disk");
+        if (m.level === "manual")
+          return line(t.state === "ready" ? "Downloaded the video you picked" : "Approved by you, downloading");
+        if (t.state === "working")
+          return line(
+            { pending: "Waiting to download", downloading: "Downloading…", approved: "Approved, waiting to download" }[
+              t.status
+            ] || t.status,
+          );
+        if (m.level === "accept") return line("Auto-matched · " + (m.reasons || []).join("; "));
+        return null; // downloaded before match details were recorded
+      }
+
+      function trackRow(t) {
+        return el(
+          "div",
+          { class: "trk v " + t.state },
+          el("div", { class: "n" }, t.position + 1),
           el(
             "div",
-            { class: "row" },
+            { style: "min-width:0" },
+            el("div", { class: "t" }, t.title),
             el(
               "div",
-              { class: "grow" },
-              el("h2", {}, "Today"),
-              el(
-                "p",
-                { class: "sub" },
-                "Your Daily Dig, with the reason behind every pick.",
-              ),
+              { class: "a" },
+              t.artist,
+              ...t.flags.map((f) => el("span", { class: "flag", title: FLAGS[f][1] }, FLAGS[f][0])),
             ),
-            el(
-              "button",
-              {
-                class: "b p",
-                onclick: async () => {
-                  const p = (await api("/playlists")).find(
-                    (x) => x.kind === "daily_dig",
-                  );
-                  const r = await post("/playlists/" + p.id + "/build");
-                  toast(r.queued ? "Build queued" : r.note);
-                  setTimeout(render, 1500);
-                },
-              },
-              d.build_running ? "Building…" : "Build now",
-            ),
+            t.reason ? el("div", { class: "why" }, t.reason) : null,
+            matchLine(t),
+          ),
+          pill(t.status),
+          el(
+            "div",
+            { class: "acts" },
+            t.video_id
+              ? el(
+                  "a",
+                  {
+                    class: "i",
+                    href: "https://music.youtube.com/watch?v=" + t.video_id,
+                    target: "_blank",
+                    rel: "noopener",
+                    title: "Open the matched video",
+                    style: "text-decoration:none;color:var(--tx)",
+                  },
+                  "▶",
+                )
+              : null,
+            t.status === "review" && t.video_id
+              ? el(
+                  "button",
+                  {
+                    class: "i",
+                    title: "Approve the suggested video",
+                    onclick: () => act(post("/tracks/" + t.id + "/approve"), "Approved, downloading"),
+                  },
+                  "✅",
+                )
+              : null,
+            ["review", "failed"].includes(t.status)
+              ? el("button", { class: "i", title: "Review match: pick the right video", onclick: () => reviewModal(t.id) }, "🔎")
+              : null,
+            t.status === "failed"
+              ? el(
+                  "button",
+                  { class: "i", title: "Retry auto-match", onclick: () => act(post("/tracks/" + t.id + "/retry"), "Retrying") },
+                  "↻",
+                )
+              : null,
+            el("button", { class: "i", title: "More like this", onclick: () => fb(t.id, "like") }, "👍"),
+            el("button", { class: "i", title: "Not for me", onclick: () => fb(t.id, "dislike") }, "👎"),
+            el("button", { class: "i", title: "Block this artist", onclick: () => fb(t.id, "block_artist") }, "🚫"),
+          ),
+        );
+      }
+
+      async function viewer() {
+        const [list, st] = await Promise.all([api("/overview"), api("/status")]);
+        const order = PL_GROUPS.map(([g]) => g);
+        const shown = list
+          .filter((p) => p.total || p.enabled || p.building)
+          .sort((a, b) => order.indexOf(plGroup(a.kind)) - order.indexOf(plGroup(b.kind)) || a.id - b.id);
+        if (!shown.find((p) => p.id === selPl))
+          selPl = (shown.find((p) => p.kind === "daily_dig") || shown[0] || {}).id ?? null;
+        const p = shown.find((x) => x.id === selPl);
+        const tracks = p ? await api("/playlists/" + p.id + "/tracks") : [];
+        const sum = (k) => shown.reduce((n, x) => n + x.states[k], 0);
+        const unsure = sum("unsure"),
+          failed = sum("failed");
+
+        const root = el("div");
+        root.append(
+          el("h2", {}, "Playlists"),
+          el(
+            "p",
+            { class: "sub" },
+            "Every DailyDig playlist and what happened to each track. ",
+            unsure || failed
+              ? [unsure ? unsure + " need review" : null, failed ? failed + " failed" : null].filter(Boolean).join(", ") +
+                  " across all playlists."
+              : "Nothing needs your attention.",
           ),
         );
         if (!st.configured.listenbrainz_user)
@@ -584,85 +885,148 @@
               "DailyDig learns from your ListenBrainz history; without a username there is nothing to learn from yet.",
             ),
           );
-        const card = el("div", { class: "card" });
-        if (!d.tracks.length)
-          card.append(
+
+        // sidebar: grouped list, keeps its scroll position across live refreshes
+        const prevScroll = document.querySelector(".pl-list")?.scrollTop || 0;
+        const side = el("div", { class: "card pl-list" });
+        let g = null;
+        for (const x of shown) {
+          if (plGroup(x.kind) !== g) {
+            g = plGroup(x.kind);
+            side.append(el("div", { class: "grp" }, g));
+          }
+          side.append(
             el(
-              "div",
-              { class: "empty" },
-              el("img", { src: "/icon.svg", alt: "" }),
-              d.build_running
-                ? "Building your first playlist…"
-                : "No playlist yet. Hit “Build now”.",
+              "button",
+              {
+                class: "pl-item" + (x.id === selPl ? " on" : "") + (x.total ? "" : " dim"),
+                onclick: () => openPlaylist(x.id),
+              },
+              el(
+                "div",
+                { class: "nm" },
+                el("span", {}, x.name + (x.label ? " · " + x.label : "")),
+                x.building ? el("span", { class: "why" }, "building…") : null,
+                x.states.unsure ? el("span", { class: "badge", title: x.states.unsure + " need review" }, x.states.unsure) : null,
+                x.states.failed ? el("span", { class: "badge bad", title: x.states.failed + " failed" }, x.states.failed) : null,
+                !x.total && !x.building ? el("span", { class: "why" }, "empty") : null,
+              ),
+              stackBar(x.states, x.total),
             ),
           );
-        d.tracks.forEach((t, i) =>
-          card.append(
+        }
+        if (!shown.length) side.append(el("div", { class: "why" }, "No playlists enabled."));
+        requestAnimationFrame(() => (side.scrollTop = prevScroll));
+
+        const main = el("div", { style: "min-width:0" });
+        if (!p)
+          main.append(
             el(
               "div",
-              { class: "trk" },
-              el("div", { class: "n" }, i + 1),
+              { class: "card empty" },
+              el("img", { src: "/icon.svg", alt: "" }),
+              "No playlists enabled. Turn some on in Schedules.",
+            ),
+          );
+        else {
+          const chip = (k, label, n) =>
+            el(
+              "button",
+              {
+                class: "fchip" + (plFilter === k ? " on" : ""),
+                disabled: k !== "all" && !n && plFilter !== k,
+                title: k === "all" ? null : STATE_META[k][1],
+                onclick: () => {
+                  plFilter = k;
+                  render();
+                },
+              },
+              k === "all" ? null : el("span", { class: "dot st-" + k }),
+              label + " " + n,
+            );
+          main.append(
+            el(
+              "div",
+              { class: "card" },
               el(
                 "div",
-                { style: "min-width:0" },
-                el("div", { class: "t" }, t.title),
-                el("div", { class: "a" }, t.artist),
-                el("div", { class: "why" }, t.reason),
-                t.error
-                  ? el(
-                      "div",
-                      { class: "why", style: "color:var(--warn)" },
-                      t.error,
-                    )
-                  : null,
-              ),
-              pill(t.status),
-              el(
-                "div",
-                {},
+                { class: "row" },
                 el(
-                  "button",
-                  {
-                    class: "i",
-                    title: "More like this",
-                    onclick: () => fb(t.id, "like"),
-                  },
-                  "👍",
+                  "div",
+                  { class: "grow", style: "min-width:200px" },
+                  el("h2", {}, p.name + (p.label ? " · " + p.label : "")),
+                  p.description ? el("div", { class: "desc" }, p.description) : null,
+                  el(
+                    "div",
+                    { class: "why" },
+                    [
+                      "built " + ago(p.last_run),
+                      p.enabled ? "next " + ago(p.next_run) : "disabled",
+                      p.delivery === "subsonic" ? "Navidrome playlist" : "M3U8 + Navidrome",
+                    ].join(" · "),
+                  ),
                 ),
-                el(
-                  "button",
-                  {
-                    class: "i",
-                    title: "Not for me",
-                    onclick: () => fb(t.id, "dislike"),
-                  },
-                  "👎",
-                ),
-                el(
-                  "button",
-                  {
-                    class: "i",
-                    title: "Block this artist",
-                    onclick: () => fb(t.id, "block_artist"),
-                  },
-                  "🚫",
-                ),
-                ["review", "failed"].includes(t.status)
+                p.states.failed
                   ? el(
                       "button",
                       {
-                        class: "i",
-                        title: "Review match",
-                        onclick: () => reviewModal(t.id),
+                        class: "b",
+                        onclick: () =>
+                          post("/playlists/" + p.id + "/retry_failed")
+                            .then((r) => {
+                              toast("Retrying " + r.retried + " tracks");
+                              render();
+                            })
+                            .catch((e) => toast(e.message)),
                       },
-                      "🔎",
+                      "Retry failed (" + p.states.failed + ")",
                     )
                   : null,
+                el(
+                  "button",
+                  {
+                    class: "b p",
+                    disabled: p.building,
+                    onclick: async () => {
+                      try {
+                        const r = await post("/playlists/" + p.id + "/build");
+                        toast(r.queued ? "Build queued" : r.note);
+                        setTimeout(render, 1500);
+                      } catch (e) {
+                        toast(e.message);
+                      }
+                    },
+                  },
+                  p.building ? "Building…" : "Build now",
+                ),
+              ),
+              stackBar(p.states, p.total, true),
+              el(
+                "div",
+                { class: "fchips" },
+                chip("all", "All", p.total),
+                ...STATE_ORDER.map((s) => chip(s, STATE_META[s][0], p.states[s])),
               ),
             ),
-          ),
-        );
-        root.append(card);
+          );
+          const card = el("div", { class: "card" });
+          const vis = tracks.filter((t) => plFilter === "all" || t.state === plFilter);
+          if (!vis.length)
+            card.append(
+              el(
+                "div",
+                { class: "empty" },
+                tracks.length
+                  ? "Nothing in this state."
+                  : p.building
+                    ? "Building this playlist…"
+                    : "No tracks yet. Hit “Build now”.",
+              ),
+            );
+          vis.forEach((t) => card.append(trackRow(t)));
+          main.append(card);
+        }
+        root.append(el("div", { class: "pv" }, side, main));
         return root;
       }
       async function fb(id, action) {
@@ -681,15 +1045,15 @@
         }
       }
 
-      async function playlists() {
+      async function schedules() {
         const list = await api("/playlists");
         const root = el("div");
         root.append(
-          el("h2", {}, "Playlists"),
+          el("h2", {}, "Schedules"),
           el(
             "p",
             { class: "sub" },
-            "Each playlist has its own schedule, size and rules. Changes apply on the next build.",
+            "Each playlist has its own schedule, size and rules. Changes apply on the next build. See what each one contains in Playlists.",
           ),
           radioCard(),
         );
@@ -763,6 +1127,7 @@
                   "div",
                   { class: "grow" },
                   el("b", {}, p.name + (p.label ? " · " + p.label : "")),
+                  p.description ? el("div", { class: "desc" }, p.description) : null,
                   el(
                     "div",
                     { class: "why" },
@@ -813,41 +1178,7 @@
                 "div",
                 { class: "row", style: "margin-top:12px" },
                 el("button", { class: "b", onclick: save }, "Save"),
-                el(
-                  "button",
-                  {
-                    class: "b",
-                    onclick: async () => {
-                      const t = await api("/playlists/" + p.id + "/tracks");
-                      const box = el("div");
-                      t.forEach((x) =>
-                        box.append(
-                          el(
-                            "div",
-                            { class: "why" },
-                            x.position +
-                              1 +
-                              ". " +
-                              x.artist +
-                              " — " +
-                              x.title +
-                              "  [" +
-                              x.status +
-                              "]",
-                          ),
-                        ),
-                      );
-                      const c = root.querySelector("#tr" + p.id);
-                      if (c) c.remove();
-                      else {
-                        box.id = "tr" + p.id;
-                        box.style.marginTop = "10px";
-                        event.target.closest(".card").append(box);
-                      }
-                    },
-                  },
-                  "Tracks",
-                ),
+                el("button", { class: "b", onclick: () => openPlaylist(p.id) }, "View tracks"),
               ),
             ),
           );
@@ -1777,7 +2108,8 @@
       nav();
       render();
       window.addEventListener("hashchange", () => {
-        const [pg, q] = location.hash.slice(1).split("?");
+        const [h, q] = location.hash.slice(1).split("?");
+        const pg = pageOf(h);
         if (pages[pg] && pg !== cur) {
           cur = pg;
           nav();
@@ -1793,7 +2125,7 @@
           $("#chips").textContent =
             (j.running ? j.running + " running · " : "") +
             (j.queued ? j.queued + " queued" : "idle");
-          if (["today", "downloader"].includes(cur) && !es._busy) {
+          if (["playlists", "downloader"].includes(cur) && !es._busy) {
             clearTimeout(es._t);
             es._t = setTimeout(render, 600);
           }

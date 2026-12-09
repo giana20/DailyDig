@@ -76,16 +76,18 @@ async def _download(ctx, row) -> dict:
             return await ctx.ytm.search_songs(f"{artist} {title}", limit=5)
         results = await ctx.cache.get_or_fetch(f"ytm:search:{norm(artist)}|{norm(title)}", search, 6 * 3600)
         verdict = pick_best(title, artist, expected_s, results or [])
+        match = json.dumps({"level": verdict.level, "score": round(verdict.score, 3), "reasons": verdict.reasons[:6]})
         if verdict.level == "reject":
-            _set(ctx, rid, status="failed", error="no confident match: " + "; ".join(verdict.reasons)[:300])
+            _set(ctx, rid, status="failed", match_json=match,
+                 error="no confident match: " + "; ".join(verdict.reasons)[:300])
             return {"status": "failed", "reasons": verdict.reasons}
         if verdict.level != "accept" or always_review(ctx):
             why = "; ".join(verdict.reasons)[:300]
-            _set(ctx, rid, status="review", video_id=verdict.video_id,
+            _set(ctx, rid, status="review", video_id=verdict.video_id, match_json=match,
                  error=f"{verdict.level}: {why}" + (" (manual review on)" if verdict.level == "accept" else ""))
             return {"status": "review", "reasons": verdict.reasons}
         vid = verdict.video_id
-        _set(ctx, rid, video_id=vid)
+        _set(ctx, rid, video_id=vid, match_json=match)
 
     req = DLRequest(video_id=vid, url=ctx.ytm.watch_url(vid), title=title, artist=artist, duration_s=expected_s,
                     recording_mbid=mbid, artist_mbid=amb, **_album_hint(ctx, artist, title, vid))
@@ -114,7 +116,7 @@ def approve(ctx, row_id: int, video_id: str | None = None) -> bool:
     vid = video_id or row["video_id"]
     if not vid:
         return False
-    _set(ctx, row_id, status="approved", video_id=vid, error=None)
+    _set(ctx, row_id, status="approved", video_id=vid, error=None, match_json=json.dumps({"level": "manual"}))
     ctx.queue.enqueue("download_track", {"id": row_id}, dedupe_key=f"dl:{row_id}", max_attempts=2)
     return True
 

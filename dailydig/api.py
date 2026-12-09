@@ -148,10 +148,13 @@ def _pl_out(ctx, r) -> dict:
     counts = {x["status"]: x["n"] for x in ctx.db.query(
         "SELECT status, COUNT(*) n FROM playlist_tracks WHERE playlist_id=? AND status!='retired' GROUP BY status", (r["id"],))}
     cfg = json.loads(r["config_json"] or "{}")
-    label = ctx.db.kv_get(f"mix_label:{cfg['mix_index']}") if cfg.get("source") == "mix" else None
+    is_mix = cfg.get("source") == "mix"
+    label = ctx.db.kv_get(f"mix_label:{cfg['mix_index']}") if is_mix else None
+    mix = (ctx.db.kv_get(f"mix_info:{cfg['mix_index']}") or {"label": label}) if is_mix else None
     return {"id": r["id"], "kind": r["kind"], "name": r["name"], "enabled": bool(r["enabled"]), "cron": r["schedule_cron"],
             "config": cfg, "last_run": r["last_run"], "next_run": r["next_run"], "counts": counts,
-            "label": label, "delivery": playlists.delivery_mode(cfg)}
+            "label": label, "delivery": playlists.delivery_mode(cfg),
+            "description": playlists.describe(r["kind"], cfg, mix)}
 
 
 @app.get("/api/playlists")
@@ -202,17 +205,40 @@ async def build_now(pid: int, request: Request):
 
 @app.get("/api/playlists/{pid}/tracks")
 async def playlist_tracks(pid: int, request: Request):
-    rows = C(request).db.query(
-        "SELECT id,position,title,artist,reason,score,status,generator,error,video_id FROM playlist_tracks "
-        "WHERE playlist_id=? AND status!='retired' ORDER BY position", (pid,))
-    return [dict(r) for r in rows]
+    return playlists.tracks_view(C(request), pid)
 
 
-@app.get("/api/today")
-async def today(request: Request):
+def _building(ctx) -> set[int]:
+    return {r["pid"] for r in ctx.db.query(
+        "SELECT json_extract(payload,'$.playlist_id') pid FROM jobs "
+        "WHERE kind='build_playlist' AND state IN ('queued','running')")}
+
+
+@app.get("/api/overview")
+async def overview(request: Request):
+    """Every playlist with its tracks folded into ready / working / unsure / failed / gone."""
     ctx = C(request)
-    return {"playlist": "daily_dig", "tracks": playlists.current_tracks(ctx, "daily_dig"),
-            "build_running": bool(ctx.db.one("SELECT 1 FROM jobs WHERE kind='build_playlist' AND state IN ('queued','running')"))}
+    counts, building = playlists.state_counts(ctx), _building(ctx)
+    out = []
+    for r in ctx.db.query("SELECT * FROM playlists ORDER BY id"):
+        p = _pl_out(ctx, r)
+        p["states"] = counts.get(r["id"], dict.fromkeys(playlists.STATES, 0))
+        p["total"] = sum(p["states"].values())
+        p["building"] = r["id"] in building
+        out.append(p)
+    return out
+
+
+@app.post("/api/playlists/{pid}/retry_failed")
+async def retry_failed(pid: int, request: Request):
+    ctx = C(request)
+    ids = [r["id"] for r in ctx.db.query(
+        "SELECT id FROM playlist_tracks WHERE playlist_id=? AND status='failed'", (pid,))]
+    for tid in ids:
+        ctx.db.execute("UPDATE playlist_tracks SET status='pending', error=NULL, video_id=NULL, match_json=NULL "
+                       "WHERE id=? AND status='failed'", (tid,))
+        ctx.queue.enqueue("download_track", {"id": tid}, dedupe_key=f"dl:{tid}", max_attempts=2)
+    return {"retried": len(ids)}
 
 
 # ---- tracks / feedback -----------------------------------------------------------------------------------
@@ -226,7 +252,8 @@ async def approve(tid: int, request: Request, video_id: str | None = None):
 @app.post("/api/tracks/{tid}/retry")
 async def retry(tid: int, request: Request):
     ctx = C(request)
-    n = ctx.db.execute("UPDATE playlist_tracks SET status='pending', error=NULL, video_id=NULL WHERE id=? AND status IN ('failed','review')", (tid,))
+    n = ctx.db.execute("UPDATE playlist_tracks SET status='pending', error=NULL, video_id=NULL, match_json=NULL "
+                       "WHERE id=? AND status IN ('failed','review')", (tid,))
     if not n:
         raise HTTPException(404, "track not found or not retryable")
     ctx.queue.enqueue("download_track", {"id": tid}, dedupe_key=f"dl:{tid}", max_attempts=2)
