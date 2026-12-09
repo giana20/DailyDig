@@ -12,10 +12,10 @@ from contextlib import asynccontextmanager
 
 from croniter import croniter
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
-from . import __version__, bandit, cleanup, playlists, taste
+from . import __version__, bandit, cleanup, evaluation, playlists, releases, scrobble, taste, trending
 from .config import get_settings
 from .context import Context
 from .db import now
@@ -28,7 +28,10 @@ log = logging.getLogger("dailydig.api")
 STATIC = os.path.join(os.path.dirname(__file__), "static")
 ICON_PATHS = {"/icon.svg", "/favicon.ico"}
 CONFIG_KEYS = {"size", "generators", "mode", "exploration", "cooldown_days", "pop_begin", "pop_end", "max_artist_plays",
-               "include_library", "download", "jam_kinds", "days", "fresh_days", "use_ml", "one_per_artist", "lb_mode"}
+               "include_library", "download", "jam_kinds", "days", "fresh_days", "use_ml", "one_per_artist", "lb_mode",
+               "delivery", "taste_filter", "region", "genre", "artist", "artist_mbid", "library_ratio", "window_days",
+               "min_plays", "dormant_days", "period", "seeds", "twins", "graph_seeds", "label_mates", "fresh_max",
+               "deep_from"}
 
 
 @asynccontextmanager
@@ -107,7 +110,7 @@ async def status(request: Request):
     ctx = C(request)
     s = ctx.settings
     return {
-        "version": __version__, "user": s.lb_user, "region": s.region, "tier": s.tier,
+        "version": __version__, "user": s.lb_user, "region": s.region,
         "providers": [p.health() for p in ctx.providers.values()],
         "jobs": ctx.queue.counts(), "ranker": ctx.db.kv_get("ranker_stats"),
         "configured": {"listenbrainz_user": bool(s.lb_user), "lb_token": bool(s.lb_token),
@@ -144,9 +147,11 @@ async def train(request: Request):
 def _pl_out(ctx, r) -> dict:
     counts = {x["status"]: x["n"] for x in ctx.db.query(
         "SELECT status, COUNT(*) n FROM playlist_tracks WHERE playlist_id=? AND status!='retired' GROUP BY status", (r["id"],))}
+    cfg = json.loads(r["config_json"] or "{}")
+    label = ctx.db.kv_get(f"mix_label:{cfg['mix_index']}") if cfg.get("source") == "mix" else None
     return {"id": r["id"], "kind": r["kind"], "name": r["name"], "enabled": bool(r["enabled"]), "cron": r["schedule_cron"],
-            "config": json.loads(r["config_json"] or "{}"), "last_run": r["last_run"], "next_run": r["next_run"],
-            "counts": counts}
+            "config": cfg, "last_run": r["last_run"], "next_run": r["next_run"], "counts": counts,
+            "label": label, "delivery": playlists.delivery_mode(cfg)}
 
 
 @app.get("/api/playlists")
@@ -365,20 +370,12 @@ async def submit_listens(request: Request):
     ctx = C(request)
     if not _ingest_ok(ctx, request):
         raise HTTPException(401, "Invalid token")
-    body = await request.json()
-    kind, payload = body.get("listen_type"), body.get("payload") or []
-    stored = 0
-    if kind in ("single", "import"):
-        user = ctx.settings.lb_user or "me"
-        evs = [e for e in (taste.parse_listen(user, {**l, "listened_at": l.get("listened_at") or int(now())}) for l in payload) if e]
-        stored = taste.store_events(ctx, evs)
-    fan = ctx.db.kv_get("scrobble_fanout", {"listenbrainz": True})
-    if fan.get("listenbrainz") and ctx.settings.lb_token and kind in ("single", "import", "playing_now"):
-        try:  # forward to the real ListenBrainz; local copy is already safe
-            await ctx.lb.submit_listens(body)
-        except Exception as e:  # noqa: BLE001
-            log.warning("fan-out to ListenBrainz failed: %s", e)
-    return {"status": "ok", "stored": stored}
+    try:
+        body = await request.json()
+    except ValueError:
+        raise HTTPException(400, "Invalid JSON") from None
+    res = scrobble.ingest(ctx, body)      # local copy first; every sink gets its own retried job
+    return {"status": "ok", **res}
 
 
 # ---- YouTube cookies (for yt-dlp) ---------------------------------------------------------------
@@ -454,3 +451,172 @@ async def patch_downloader(body: DownloaderPatch, request: Request):
     if body.always_review is not None:
         ctx.db.kv_set("always_review", body.always_review)
     return {"always_review": pipeline.always_review(ctx)}
+
+# ---- trending ----------------------------------------------------------------------------------------------
+@app.get("/api/trending")
+async def trending_view(request: Request, region: str | None = None):
+    ctx = C(request)
+    c = trending.chart(ctx, region)
+    for e in c["entries"]:
+        e["momentum"] = trending.momentum_label(e)
+    return {**c, "regions": trending.regions(ctx), "refreshed_at": ctx.db.kv_get("charts_refreshed_at"),
+            "disabled_sources": sorted(trending.disabled_sources(ctx)), "all_sources": list(trending.SOURCES),
+            "viral": trending.viral(ctx, region, 20)}
+
+
+@app.post("/api/trending/refresh")
+async def trending_refresh(request: Request):
+    return {"queued": C(request).queue.enqueue("charts_refresh", {}, dedupe_key="sys:charts_refresh")}
+
+
+class SourceToggle(BaseModel):
+    source: str
+    enabled: bool
+
+
+@app.patch("/api/trending/sources")
+async def trending_sources(body: SourceToggle, request: Request):
+    ctx = C(request)
+    if body.source not in trending.SOURCES:
+        raise HTTPException(404, "unknown chart source")
+    off = trending.disabled_sources(ctx)
+    off = off - {body.source} if body.enabled else off | {body.source}
+    ctx.db.kv_set("charts_disabled", sorted(off))
+    return {"disabled_sources": sorted(off)}
+
+
+# ---- on-demand radio + genre radars ----------------------------------------------------------------------------
+class RadioBody(BaseModel):
+    artist: str
+    lb_mode: str = "medium"          # easy | medium | hard
+    pop_begin: int = 0
+    pop_end: int = 100
+    size: int = 30
+    download: bool = True
+
+
+@app.post("/api/radio")
+async def artist_radio(body: RadioBody, request: Request):
+    ctx = C(request)
+    if not body.artist.strip():
+        raise HTTPException(422, "artist required")
+    if body.lb_mode not in ("easy", "medium", "hard") or not (0 <= body.pop_begin < body.pop_end <= 100) \
+            or not (1 <= body.size <= 100):
+        raise HTTPException(422, "lb_mode easy|medium|hard, 0 <= pop_begin < pop_end <= 100, size 1..100")
+    pl = ctx.db.one("SELECT * FROM playlists WHERE kind='artist_radio'")
+    cfg = {**json.loads(pl["config_json"] or "{}"), "artist": body.artist.strip(), "artist_mbid": None,
+           "lb_mode": body.lb_mode, "pop_begin": body.pop_begin, "pop_end": body.pop_end, "size": body.size,
+           "download": body.download}
+    ctx.db.execute("UPDATE playlists SET config_json=? WHERE id=?", (json.dumps(cfg), pl["id"]))
+    jid = ctx.queue.enqueue("build_playlist", {"playlist_id": pl["id"]}, dedupe_key=f"build:{pl['id']}", max_attempts=2)
+    return {"playlist_id": pl["id"], "queued": jid}
+
+
+class GenreBody(BaseModel):
+    genre: str
+
+
+@app.get("/api/genres")
+async def genres(request: Request):
+    ctx = C(request)
+    return [_pl_out(ctx, r) for r in ctx.db.query("SELECT * FROM playlists WHERE kind LIKE 'genre:%' ORDER BY id")]
+
+
+@app.post("/api/genres")
+async def add_genre(body: GenreBody, request: Request):
+    g = body.genre.strip().lower()
+    if not g or len(g) > 60:
+        raise HTTPException(422, "genre required (max 60 chars)")
+    ctx = C(request)
+    pid = playlists.add_genre_radar(ctx, g)
+    ctx.queue.enqueue("build_playlist", {"playlist_id": pid}, dedupe_key=f"build:{pid}", max_attempts=2)
+    return _pl_out(ctx, ctx.db.one("SELECT * FROM playlists WHERE id=?", (pid,)))
+
+
+@app.delete("/api/genres/{genre}")
+async def delete_genre(genre: str, request: Request):
+    ctx = C(request)
+    r = ctx.db.one("SELECT id FROM playlists WHERE kind=?", (f"genre:{genre.strip().lower()}",))
+    if not r:
+        raise HTTPException(404, "no such genre radar")
+    ctx.db.execute("UPDATE playlist_tracks SET status='retired' WHERE playlist_id=? AND status NOT IN ('promoted','retired')",
+                   (r["id"],))
+    ctx.db.execute("DELETE FROM playlists WHERE id=?", (r["id"],))
+    return {"ok": True}
+
+
+# ---- scrobblers --------------------------------------------------------------------------------------------------
+@app.get("/api/scrobblers")
+async def scrobblers(request: Request):
+    ctx = C(request)
+    base = str(request.base_url).rstrip("/")
+    return {"sinks": [{**scrobble.public_sink(s), "ready": scrobble.sink_ready(ctx, s)} for s in scrobble.get_sinks(ctx)],
+            "stats": ctx.db.kv_get("scrobble_stats", {}), "now_playing": ctx.db.kv_get("now_playing"),
+            "ingest_url": f"{base}/apis/listenbrainz", "ingest_token_set": bool(ctx.settings.ingest_token),
+            "lb_token_env": bool(ctx.settings.lb_token),
+            "pending": ctx.db.one("SELECT COUNT(*) n FROM jobs WHERE kind='scrobble_forward' AND state IN ('queued','running')")["n"],
+            "skips_30d": ctx.db.one("SELECT COUNT(*) n FROM play_events WHERE outcome='skipped' AND played_at>?",
+                                    (int(now() - 30 * 86400),))["n"]}
+
+
+class SinkBody(BaseModel):
+    id: str | None = None
+    name: str | None = None
+    type: str
+    url: str | None = None
+    token: str | None = None
+    api_key: str | None = None
+    api_secret: str | None = None
+    enabled: bool | None = None
+    use_env_token: bool | None = None
+
+
+@app.post("/api/scrobblers")
+async def save_scrobbler(body: SinkBody, request: Request):
+    try:
+        s = scrobble.save_sink(C(request), body.model_dump())
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from None
+    return scrobble.public_sink(s)
+
+
+@app.delete("/api/scrobblers/{sid}")
+async def delete_scrobbler(sid: str, request: Request):
+    if not scrobble.delete_sink(C(request), sid):
+        raise HTTPException(404, "no such sink")
+    return {"ok": True}
+
+
+@app.get("/api/scrobblers/{sid}/lastfm/connect")
+async def lastfm_connect(sid: str, request: Request):
+    sink = next((s for s in scrobble.get_sinks(C(request)) if s["id"] == sid and s["type"] == "lastfm"), None)
+    if not sink or not (sink.get("api_key") and sink.get("api_secret")):
+        raise HTTPException(422, "save the Last.fm API key and secret first")
+    cb = str(request.base_url).rstrip("/") + f"/api/scrobblers/lastfm/callback?sink={sid}"
+    return {"url": scrobble.lastfm_auth_url(sink, cb)}
+
+
+@app.get("/api/scrobblers/lastfm/callback", include_in_schema=False)
+async def lastfm_callback(request: Request, sink: str, token: str):
+    try:
+        await scrobble.lastfm_finish_auth(C(request), sink, token)
+    except ValueError as e:
+        return RedirectResponse(f"/#scrobblers?error={str(e)[:120]}")
+    return RedirectResponse("/#scrobblers")
+
+
+# ---- evaluation / releases -----------------------------------------------------------------------------------------
+@app.get("/api/eval")
+async def eval_view(request: Request):
+    ctx = C(request)
+    return {"reports": evaluation.reports(ctx), "current": evaluation.compute(ctx)}
+
+
+@app.post("/api/eval/run")
+async def eval_run(request: Request):
+    return {"queued": C(request).queue.enqueue("eval_report", {}, dedupe_key="sys:eval_report")}
+
+
+@app.get("/api/releases/upcoming")
+async def upcoming_releases(request: Request):
+    return releases.upcoming(C(request))

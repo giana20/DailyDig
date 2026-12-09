@@ -94,6 +94,15 @@ class YTM(Provider):
     async def charts(self, country: str = "US") -> dict:
         return await self._call(self._client().get_charts, country.upper())
 
+    async def playlist_tracks(self, playlist_id: str, limit: int = 100) -> list[dict]:
+        res = await self._call(self._client().get_playlist, playlist_id, limit=limit)
+        out = []
+        for t in (res or {}).get("tracks") or []:
+            out.append({"video_id": t.get("videoId"), "title": t.get("title", ""),
+                        "artists": [a.get("name", "") for a in t.get("artists") or []],
+                        "duration_s": t.get("duration_seconds") or _parse_len(t.get("duration"))})
+        return [t for t in out if t["video_id"] and t["title"]]
+
     @staticmethod
     def watch_url(video_id: str) -> str:
         return f"https://music.youtube.com/watch?v={video_id}"

@@ -50,7 +50,6 @@ class Settings:
     ascii_filenames: bool = field(default_factory=lambda: _bool("ASCII_FILENAMES", False))
 
     region: str = field(default_factory=lambda: _env("REGION", "us").lower())
-    tier: str = field(default_factory=lambda: _env("TIER", "core"))
     port: int = field(default_factory=lambda: int(_env("PORT", "8090")))
     contact: str = field(default_factory=lambda: _env("CONTACT", "dailydig@localhost"))
 

@@ -111,6 +111,13 @@ class ListenBrainz(Provider):
                                 {"days": days, "future": str(future).lower(), "sort": "release_date"})
         return ((j or {}).get("payload") or {}).get("releases") or []
 
+    async def global_fresh_releases(self, days: int = 14) -> list[dict]:
+        """Site-wide fresh releases (not personalised): the pool for Fresh Finds."""
+        j = await self.get_json("/1/explore/fresh-releases/",
+                                {"days": days, "sort": "release_date", "past": "true", "future": "false"})
+        p = (j or {}).get("payload") or {}
+        return (p.get("releases") if isinstance(p, dict) else p) or []
+
     async def similar_users(self, user: str | None = None) -> list[dict]:
         j = await self.get_json(f"/1/user/{user or self.user}/similar-users")
         return (j or {}).get("payload") or []

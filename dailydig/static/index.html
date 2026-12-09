@@ -494,8 +494,10 @@
         return e;
       }
 
-      const pages = { today, playlists, providers, downloader, taste, system };
-      let cur = location.hash.slice(1) || "today";
+      const pages = { today, playlists, trending, providers, downloader, scrobblers, taste, system };
+      const [hashPage, hashQuery] = location.hash.slice(1).split("?");
+      let cur = pages[hashPage] ? hashPage : "today";
+      if (hashQuery && hashQuery.startsWith("error=")) setTimeout(() => toast(decodeURIComponent(hashQuery.slice(6))), 300);
       function nav() {
         const n = $("#nav");
         n.replaceChildren(
@@ -516,11 +518,23 @@
           ),
         );
       }
+      let renderSeq = 0, shownPage = null;
       async function render() {
         const m = $("#main");
+        const seq = ++renderSeq, page = cur;
+        if (page !== shownPage) {
+          const t = setTimeout(() => seq === renderSeq && m.replaceChildren(el("div", { class: "why" }, "Loading…")), 250);
+          m._loadTimer = t;
+        }
         try {
-          m.replaceChildren(await pages[cur]());
+          const node = await pages[page]();
+          if (seq !== renderSeq) return;                   // a newer render started meanwhile
+          clearTimeout(m._loadTimer);
+          m.replaceChildren(node);
+          shownPage = page;
         } catch (e) {
+          if (seq !== renderSeq) return;
+          clearTimeout(m._loadTimer);
           m.replaceChildren(
             el("div", { class: "card" }, "Something went wrong: " + e.message),
           );
@@ -677,8 +691,16 @@
             { class: "sub" },
             "Each playlist has its own schedule, size and rules. Changes apply on the next build.",
           ),
+          radioCard(),
         );
+        let lastGroup = null;
+        const order = PL_GROUPS.map(([g]) => g);
+        list.sort((a, b) => order.indexOf(plGroup(a.kind)) - order.indexOf(plGroup(b.kind)));
         for (const p of list) {
+          if (plGroup(p.kind) !== lastGroup) {
+            lastGroup = plGroup(p.kind);
+            root.append(h3(lastGroup));
+          }
           const cfg = p.config,
             f = {};
           const field = (k, label, node) => {
@@ -740,7 +762,7 @@
                 el(
                   "div",
                   { class: "grow" },
-                  el("b", {}, p.name),
+                  el("b", {}, p.name + (p.label ? " · " + p.label : "")),
                   el(
                     "div",
                     { class: "why" },
@@ -748,7 +770,8 @@
                       ago(p.last_run) +
                       " · next " +
                       ago(p.next_run) +
-                      (counts ? " · " + counts : ""),
+                      (counts ? " · " + counts : "") +
+                      " · " + (p.delivery === "subsonic" ? "Navidrome playlist" : "M3U8"),
                   ),
                 ),
                 sw(p.enabled, (v) =>
@@ -767,6 +790,10 @@
                   },
                   "Build now",
                 ),
+                p.kind.startsWith("genre:")
+                  ? el("button", { class: "i", title: "Remove genre radar", onclick: () =>
+                      api("/genres/" + encodeURIComponent(p.config.genre), { method: "DELETE" }).then(render) }, "🗑")
+                  : null,
               ),
               el(
                 "div",
@@ -1182,6 +1209,7 @@
           ),
         );
         root.append(b);
+        root.append(await upcomingCard());
         return root;
       }
 
@@ -1234,6 +1262,7 @@
             ),
           ),
         );
+        root.append(await evalCard());
         if (s.ranker && !s.ranker.trained)
           root.append(
             el(
@@ -1326,6 +1355,198 @@
           el("div", { class: "card" }, el("b", {}, "Recent jobs"), jt),
         );
         return root;
+      }
+
+      // ---- v1 pages ---------------------------------------------------------------------------
+      const h3 = (t) => el("b", { style: "display:block;margin:22px 0 8px" }, t);
+      const PL_GROUPS = [
+        ["Discovery", (k) => ["daily_dig", "discover_weekly", "release_radar", "fresh_finds", "taste_twin_gems", "label_scene", "deep_cuts"].includes(k)],
+        ["Daily Mixes", (k) => k.startsWith("daily_mix_")],
+        ["From your history", (k) => ["on_repeat", "repeat_rewind", "time_capsule", "replay_month", "replay_year", "rediscover"].includes(k)],
+        ["Charts", (k) => ["trending_now", "trending_for_you", "viral_radar"].includes(k)],
+        ["Genre radars", (k) => k.startsWith("genre:")],
+        ["On demand", () => true],
+      ];
+      const plGroup = (k) => PL_GROUPS.find(([, f]) => f(k))[0];
+
+      function radioCard() {
+        const artist = el("input", { placeholder: "Artist, e.g. Slowdive" });
+        const mode = el("select", {}, ...["easy", "medium", "hard"].map((m) => el("option", { value: m, selected: m === "medium" }, m)));
+        const obscure = el("input", { type: "range", min: 10, max: 100, value: 100 });
+        const lbl = el("span", {}, "Popularity: anything");
+        obscure.oninput = () => (lbl.textContent = obscure.value >= 100 ? "Popularity: anything" : "Popularity: up to " + obscure.value + "th percentile");
+        const genre = el("input", { placeholder: "Genre, e.g. shoegaze" });
+        return el(
+          "div",
+          { class: "card" },
+          el("b", {}, "Artist radio"),
+          el("p", { class: "why" }, "A one-off playlist around one artist (ListenBrainz radio + YouTube Music radio). Slide left for more obscure picks."),
+          el("div", { class: "grid2", style: "margin-top:8px" },
+            el("label", { class: "f" }, "Artist", artist),
+            el("label", { class: "f" }, "Similarity", mode),
+            el("label", { class: "f" }, lbl, obscure)),
+          el("div", { class: "row", style: "margin-top:10px" },
+            el("button", { class: "b p", onclick: async () => {
+              try {
+                await post("/radio", { artist: artist.value, lb_mode: mode.value, pop_begin: 0, pop_end: +obscure.value });
+                toast("Building Artist Radio for " + artist.value);
+              } catch (e) { toast(e.message); }
+            } }, "Start radio")),
+          el("b", { style: "display:block;margin-top:16px" }, "Pin a genre"),
+          el("p", { class: "why" }, "Adds a weekly Genre Radar playlist for that tag."),
+          el("div", { class: "row", style: "margin-top:8px" },
+            genre,
+            el("button", { class: "b", onclick: async () => {
+              try { await post("/genres", { genre: genre.value }); toast("Genre radar added"); render(); }
+              catch (e) { toast(e.message); }
+            } }, "Pin")),
+        );
+      }
+
+      const SRC_NAMES = { spotify: "Spotify (via kworb)", apple: "Apple Music", ytm: "YouTube Music", deezer: "Deezer (global only)" };
+      let trendRegion = null;
+      async function trending() {
+        const d = await api("/trending" + (trendRegion ? "?region=" + trendRegion : ""));
+        const root = el("div");
+        const region = el("select", { onchange: () => { trendRegion = region.value; render(); } },
+          ...d.regions.map((r) => el("option", { value: r, selected: r === d.region }, r.toUpperCase())));
+        root.append(
+          el("div", { class: "row" },
+            el("div", { class: "grow" }, el("h2", {}, "Trending"),
+              el("p", { class: "sub" }, "Spotify, Apple Music, YouTube Music and Deezer charts fused by rank. Momentum compares with the previous day.")),
+            region,
+            el("button", { class: "b", onclick: () => post("/trending/refresh").then(() => toast("Refreshing charts…")) }, "Refresh charts")),
+        );
+        const src = el("div", { class: "card" }, el("b", {}, "Chart sources"),
+          el("div", { class: "why" }, (d.date ? "Chart of " + d.date : "No chart yet") + " · refreshed " + ago(d.refreshed_at)));
+        d.all_sources.forEach((s) =>
+          src.append(el("div", { class: "row", style: "margin-top:8px" },
+            el("span", { class: "grow" }, SRC_NAMES[s] + (d.sources[s] ? " · " + d.sources[s] + " songs" : "")),
+            sw(!d.disabled_sources.includes(s), (v) => post("/trending/sources", { source: s, enabled: v }, "PATCH").then(() => toast(v ? "On" : "Off"))))));
+        root.append(src);
+        if (d.viral.length) {
+          const v = el("div", { class: "card" }, el("b", {}, "Viral: fastest climbers (3 days)"));
+          d.viral.slice(0, 10).forEach((e) => v.append(el("div", { class: "row", style: "margin-top:6px" },
+            el("span", { class: "pill ok" }, "▲" + e.velocity), el("span", { class: "grow" }, e.artist + " — " + e.title),
+            el("span", { class: "why" }, "#" + e.rank))));
+          root.append(v);
+        }
+        const t = el("table", {}, el("tr", {}, el("th", {}, "#"), el("th", {}, ""), el("th", {}, "Song"), el("th", {}, "Sources"), el("th", {}, "Days"), el("th", {}, "Peak")));
+        if (!d.entries.length)
+          t.append(el("tr", {}, el("td", { colspan: 6, class: "why" }, "No charts stored yet. Hit “Refresh charts”.")));
+        d.entries.forEach((e) => t.append(el("tr", {},
+          el("td", {}, e.rank),
+          el("td", {}, el("span", { class: "pill " + (e.new ? "ok" : e.delta > 0 ? "ok" : e.delta < 0 ? "reject" : "") }, e.momentum)),
+          el("td", {}, el("div", { class: "t" }, e.title), el("div", { class: "why" }, e.artist)),
+          el("td", { class: "why" }, Object.entries(e.sources).map(([s, r]) => s + " #" + r).join(", ")),
+          el("td", {}, e.days_on_chart), el("td", {}, "#" + e.peak))));
+        root.append(el("div", { class: "card" }, el("b", {}, "Fused chart"), t));
+        return root;
+      }
+
+      async function scrobblers() {
+        const d = await api("/scrobblers");
+        const root = el("div");
+        root.append(el("h2", {}, "Scrobblers"),
+          el("p", { class: "sub" }, "Point Navidrome at DailyDig and it keeps a local copy of every listen, spots skips, and forwards each scrobble to every sink below (with retries)."));
+        root.append(el("div", { class: "card kv" },
+          el("div", {}, el("b", {}, d.skips_30d), el("span", {}, "skips in 30 days")),
+          el("div", {}, el("b", {}, d.pending), el("span", {}, "forwards queued")),
+          el("div", {}, el("b", {}, d.now_playing ? d.now_playing.artist + " — " + d.now_playing.title : "—"), el("span", {}, "now playing"))));
+        root.append(el("div", { class: "card" }, el("b", {}, "Point Navidrome here"),
+          el("p", { class: "why" }, "Navidrome → Settings → ListenBrainz base URL:"),
+          el("code", { style: "user-select:all" }, d.ingest_url),
+          el("p", { class: "why" }, d.ingest_token_set ? "Use DD_INGEST_TOKEN (or your ListenBrainz token) as the token in Navidrome." : "No DD_INGEST_TOKEN set: anyone on your network can submit listens. Set one in .env.")));
+        const list = el("div", { class: "card" }, el("b", {}, "Sinks"));
+        if (!d.sinks.length) list.append(el("div", { class: "why" }, "No sinks: listens are only stored locally."));
+        d.sinks.forEach((s) => {
+          const st = d.stats[s.id] || {};
+          list.append(el("div", { class: "row", style: "margin-top:10px" },
+            el("div", { class: "grow" },
+              el("div", {}, s.name || s.id, " ", pill(s.ready ? "ok" : s.enabled ? "verify" : "disabled")),
+              el("div", { class: "why" }, (s.type === "lastfm" ? "Last.fm" : s.url) + " · sent " + (st.ok || 0) + ", failed " + (st.failed || 0) +
+                (s.type === "lastfm" && !s.has_session_key ? " · not connected yet" : "") +
+                (s.type === "listenbrainz" && !s.has_token && !(s.use_env_token && d.lb_token_env) ? " · no token" : ""))),
+            s.type === "lastfm" ? el("button", { class: "b", onclick: async () => {
+              try { location.href = (await api("/scrobblers/" + s.id + "/lastfm/connect")).url; } catch (e) { toast(e.message); }
+            } }, s.has_session_key ? "Reconnect" : "Connect") : null,
+            sw(s.enabled, (v) => post("/scrobblers", { id: s.id, type: s.type, enabled: v }).then(() => toast(v ? "Enabled" : "Disabled"))),
+            el("button", { class: "i", title: "Remove", onclick: () => api("/scrobblers/" + s.id, { method: "DELETE" }).then(render) }, "🗑")));
+        });
+        root.append(list);
+        const type = el("select", {}, el("option", { value: "listenbrainz" }, "ListenBrainz-compatible (ListenBrainz, Koito, Maloja)"), el("option", { value: "lastfm" }, "Last.fm"));
+        const name = el("input", { placeholder: "Name, e.g. Koito" });
+        const url = el("input", { placeholder: "http://koito:4110/apis/listenbrainz" });
+        const token = el("input", { placeholder: "User token", type: "password" });
+        const key = el("input", { placeholder: "Last.fm API key" });
+        const secret = el("input", { placeholder: "Last.fm shared secret", type: "password" });
+        const lbBox = el("div", { class: "grid2" }, el("label", { class: "f" }, "URL", url), el("label", { class: "f" }, "Token", token));
+        const lfBox = el("div", { class: "grid2", style: "display:none" }, el("label", { class: "f" }, "API key", key), el("label", { class: "f" }, "Shared secret", secret));
+        type.onchange = () => { const lf = type.value === "lastfm"; lbBox.style.display = lf ? "none" : ""; lfBox.style.display = lf ? "" : "none"; };
+        root.append(el("div", { class: "card" }, el("b", {}, "Add a sink"),
+          el("p", { class: "why" }, "Koito: http://koito:4110/apis/listenbrainz · Maloja: http://maloja:42010/apis/listenbrainz · ListenBrainz: https://api.listenbrainz.org. Last.fm needs your own API key (last.fm/api/account/create); API keys need Last.fm Pro since 1 Dec 2026."),
+          el("div", { class: "grid2", style: "margin-top:8px" }, el("label", { class: "f" }, "Type", type), el("label", { class: "f" }, "Name", name)),
+          lbBox, lfBox,
+          el("div", { class: "row", style: "margin-top:10px" }, el("button", { class: "b p", onclick: async () => {
+            const b = { type: type.value, name: name.value };
+            if (type.value === "lastfm") Object.assign(b, { api_key: key.value, api_secret: secret.value });
+            else Object.assign(b, { url: url.value, token: token.value });
+            try { await post("/scrobblers", b); toast("Sink saved"); render(); } catch (e) { toast(e.message); }
+          } }, "Save sink"))));
+        return root;
+      }
+
+      function lineChart(reports, series) {
+        const W = 640, H = 160, P = 24;
+        const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+        svg.setAttribute("style", "width:100%;height:auto;margin-top:8px");
+        const x = (i) => P + (reports.length < 2 ? (W - 2 * P) / 2 : (i * (W - 2 * P)) / (reports.length - 1));
+        const y = (v) => H - P - v * (H - 2 * P);
+        const add = (tag, attrs) => { const e = document.createElementNS("http://www.w3.org/2000/svg", tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); svg.append(e); return e; };
+        [0, 0.5, 1].forEach((g) => { add("line", { x1: P, x2: W - P, y1: y(g), y2: y(g), stroke: "var(--bd)" }); add("text", { x: 2, y: y(g) + 4, fill: "var(--mu)", "font-size": 10 }).textContent = g * 100 + "%"; });
+        series.forEach(([k, color]) => {
+          const pts = reports.map((r, i) => (r[k] == null ? null : [x(i), y(r[k])])).filter(Boolean);
+          if (pts.length > 1) add("polyline", { points: pts.map((p) => p.join(",")).join(" "), fill: "none", stroke: color, "stroke-width": 2 });
+          pts.forEach((p) => add("circle", { cx: p[0], cy: p[1], r: 3, fill: color }));
+        });
+        return svg;
+      }
+
+      async function evalCard() {
+        const d = await api("/eval");
+        const c = d.current, pct = (v) => (v == null ? "—" : Math.round(v * 100) + "%");
+        const card = el("div", { class: "card" },
+          el("div", { class: "row" }, el("b", { class: "grow" }, "Accuracy (last 14 days)"),
+            el("button", { class: "b", onclick: () => post("/eval/run").then(() => toast("Report queued")) }, "Save report now")),
+          el("div", { class: "kv", style: "margin-top:8px" },
+            el("div", {}, el("b", {}, pct(c.hit_rate)), el("span", {}, "played through")),
+            el("div", {}, el("b", {}, pct(c.recall)), el("span", {}, "of your discoveries found by DailyDig")),
+            el("div", {}, el("b", {}, pct(c.skip_rate)), el("span", {}, "skipped")),
+            el("div", {}, el("b", {}, pct(c.novelty)), el("span", {}, "new artists")),
+            el("div", {}, el("b", {}, c.offered), el("span", {}, "tracks offered"))));
+        if (d.reports.length) {
+          card.append(lineChart(d.reports, [["hit_rate", "var(--ok)"], ["recall", "var(--ac)"], ["skip_rate", "var(--bad)"]]),
+            el("div", { class: "why" }, "green = played through · orange = recall · red = skipped (weekly reports)"));
+        } else card.append(el("div", { class: "why", style: "margin-top:8px" }, "Weekly reports appear here every Monday."));
+        const gens = Object.entries(c.per_generator || {});
+        if (gens.length) {
+          const t = el("table", {}, el("tr", {}, el("th", {}, "Source"), el("th", {}, "Offered"), el("th", {}, "Played through")));
+          gens.forEach(([g, v]) => t.append(el("tr", {}, el("td", {}, g), el("td", {}, v.offered), el("td", {}, pct(v.hit_rate)))));
+          card.append(t);
+        }
+        return card;
+      }
+
+      async function upcomingCard() {
+        const l = await api("/releases/upcoming");
+        const c = el("div", { class: "card" }, el("b", {}, "Release calendar"),
+          el("p", { class: "why" }, "Announced releases by your artists. On release day the focus track joins Release Radar."));
+        if (!l.length) c.append(el("div", { class: "why" }, "Nothing announced yet."));
+        l.forEach((r) => c.append(el("div", { class: "row", style: "margin-top:6px" },
+          el("span", { class: "grow" }, r.artist + " — " + r.album),
+          el("span", { class: "why" }, r.done_at ? r.result : r.release_date))));
+        return c;
       }
 
       const fmt = (s) =>
@@ -1555,6 +1776,15 @@
 
       nav();
       render();
+      window.addEventListener("hashchange", () => {
+        const [pg, q] = location.hash.slice(1).split("?");
+        if (pages[pg] && pg !== cur) {
+          cur = pg;
+          nav();
+          render();
+        }
+        if (q && q.startsWith("error=")) toast(decodeURIComponent(q.slice(6)));
+      });
       try {
         const es = new EventSource("/api/events");
         es.onmessage = (e) => {

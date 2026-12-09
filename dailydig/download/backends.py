@@ -80,7 +80,7 @@ class YtDlp:
         if not meta.get("album"):                 # singles: album = track title, like most rippers
             meta["album"], meta["track"] = req.title, 1
         meta["track"] = meta.get("track") or 1
-        meta["year"] = meta.get("year") or "0000"
+        meta["year"] = meta.get("year") or ""   # unknown year: layout drops the dangling "{year} - "
         return meta
 
     async def run_ytdlp(self, url: str, workdir: str) -> str:
